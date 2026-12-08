@@ -303,7 +303,7 @@ class SnellClientOutputTest(unittest.TestCase):
                 "香港Snell5 = snell, 1.2.3.4, 23456, psk=aabbccdd00112233445566778899aabb, version=5, reuse=true\n"
                 '香港Snell5 = Snell,1.2.3.4,23456,"aabbccdd00112233445566778899aabb",version=5,udp=true,block-quic=true\n'
             )
-            patched = jd.replace("/etc/xray-node/nodes", str(root)).replace("/usr/local/bin/xray-node-expire", "/nonexistent")
+            patched = "id() { echo 0; }\n" + jd.replace("/etc/xray-node/nodes", str(root)).replace("/usr/local/bin/xray-node-expire", "/nonexistent")
             res = run_sh(patched)
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertIn("snell://aabbccdd", res.stdout)

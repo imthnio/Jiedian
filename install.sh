@@ -137,8 +137,27 @@ port_in_use() { # port_in_use <端口> <tcp|udp>
   _pi_port="$1"; _pi_proto="$2"
   if command -v ss >/dev/null 2>&1; then
     if [ "$_pi_proto" = "udp" ]; then _pi_list=$(ss -uln 2>/dev/null); else _pi_list=$(ss -ltn 2>/dev/null); fi
+    printf '%s\n' "$_pi_list" | awk -v p="$_pi_port" '
+      NR == 1 && /Local/ { next }
+      {
+        col = ($1 ~ /^(udp|tcp|raw|u_)/) ? $5 : $4
+        sub(/%.*/, "", col)
+        if (col ~ (":" p "$")) { found = 1; exit }
+      }
+      END { exit !found }
+    '
+    return $?
   elif command -v netstat >/dev/null 2>&1; then
     if [ "$_pi_proto" = "udp" ]; then _pi_list=$(netstat -uln 2>/dev/null); else _pi_list=$(netstat -ltn 2>/dev/null); fi
+    printf '%s\n' "$_pi_list" | awk -v p="$_pi_port" '
+      $1 ~ /^(tcp|udp)/ {
+        col = $4
+        sub(/%.*/, "", col)
+        if (col ~ (":" p "$")) { found = 1; exit }
+      }
+      END { exit !found }
+    '
+    return $?
   else
     # 与 wait_for_port 一致：极简系统没有 ss/netstat 时从 /proc 查。
     # 以前这里直接 return 2，调用方把“查不了”当成“空闲”，可能选中已被占用的端口；
@@ -162,7 +181,6 @@ port_in_use() { # port_in_use <端口> <tcp|udp>
     [ "$_pi_checked" = "1" ] && return 1
     return 2
   fi
-  printf '%s\n' "$_pi_list" | grep -Eq ":${_pi_port}[[:space:]]"
 }
 
 # 别的 Hysteria2 节点开了端口跳跃时，它的跳跃端口没有程序在听，ss 查不出来，
@@ -407,10 +425,12 @@ _http_body() { # _http_body [-4|-6] URL -> 正文
     return $?
   fi
   if command -v wget >/dev/null 2>&1; then
+    _hb_try=""
+    wget -V 2>&1 | grep -q "GNU Wget" && _hb_try="-t 2"
     if [ -n "$_hb_flag" ]; then
-      wget -qO- -T 20 $_hb_flag "$_hb_url" || wget -qO- -T 20 "$_hb_url"
+      wget -qO- -T 20 $_hb_try $_hb_flag "$_hb_url" || wget -qO- -T 20 $_hb_try "$_hb_url"
     else
-      wget -qO- -T 20 "$_hb_url"
+      wget -qO- -T 20 $_hb_try "$_hb_url"
     fi
     return $?
   fi
@@ -517,10 +537,12 @@ _http_save_raw() {
     return $?
   fi
   if command -v wget >/dev/null 2>&1; then
+    _hs_try=""
+    wget -V 2>&1 | grep -q "GNU Wget" && _hs_try="-t 2"
     if [ -n "$_hs_hdr" ]; then
-      wget -O "$_hs_out" -T 30 --header="$_hs_hdr" "$_hs_url"
+      wget -O "$_hs_out" -T 30 $_hs_try --header="$_hs_hdr" "$_hs_url"
     else
-      wget -O "$_hs_out" -T 30 "$_hs_url"
+      wget -O "$_hs_out" -T 30 $_hs_try "$_hs_url"
     fi
     return $?
   fi
@@ -763,7 +785,8 @@ _gh_prepare() {
 
 # _gh_text <github 地址>：小文件（校验值、API）直接打印出来。
 _gh_text() {
-  _gt_tmp="${DL_TMP:-/tmp}/xray-node-gh.$$"
+  _gt_tmp=$(mktemp "${DL_TMP:-/tmp}/xray-node-gh.XXXXXX" 2>/dev/null) \
+    || _gt_tmp="${DL_TMP:-/tmp}/xray-node-gh.$$"
   if _gh_get "$1" "$_gt_tmp" "${2:-}" >/dev/null 2>&1; then
     cat "$_gt_tmp"
     rm -f "$_gt_tmp"
@@ -839,8 +862,14 @@ _gh_hint() {
 pick_dldir() {
   for _cand in /var/tmp "$HOME" /tmp; do
     if [ -d "$_cand" ] && [ -w "$_cand" ]; then
-      _dd="${_cand}/xray-node-dl"
-      if mkdir -p "$_dd" 2>/dev/null; then
+      _dd=$(mktemp -d "${_cand}/xray-node-dl.XXXXXX" 2>/dev/null)
+      if [ -n "$_dd" ] && [ -d "$_dd" ]; then
+        chmod 700 "$_dd" 2>/dev/null || true
+        printf "%s" "$_dd"
+        return 0
+      fi
+      _dd="${_cand}/xray-node-dl.$$"
+      if mkdir -m 0700 "$_dd" 2>/dev/null; then
         printf "%s" "$_dd"
         return 0
       fi
@@ -864,17 +893,26 @@ wait_for_port() {
   _wtry=0
   while [ "$_wtry" -lt "$_wtimeout" ]; do
     if command -v ss >/dev/null 2>&1; then
-      if [ "$_wproto" = "udp" ]; then
-        ss -uln 2>/dev/null | grep -Eq ":${_wp}[[:space:]]" && return 0
-      else
-        ss -ltn 2>/dev/null | grep -Eq ":${_wp}[[:space:]]" && return 0
-      fi
+      if [ "$_wproto" = "udp" ]; then _wp_out=$(ss -uln 2>/dev/null); else _wp_out=$(ss -ltn 2>/dev/null); fi
+      printf '%s\n' "$_wp_out" | awk -v p="$_wp" '
+        NR == 1 && /Local/ { next }
+        {
+          col = ($1 ~ /^(udp|tcp|raw|u_)/) ? $5 : $4
+          sub(/%.*/, "", col)
+          if (col ~ (":" p "$")) { found = 1; exit }
+        }
+        END { exit !found }
+      ' && return 0
     elif command -v netstat >/dev/null 2>&1; then
-      if [ "$_wproto" = "udp" ]; then
-        netstat -uln 2>/dev/null | grep -Eq ":${_wp}[[:space:]]" && return 0
-      else
-        netstat -ltn 2>/dev/null | grep -Eq ":${_wp}[[:space:]]" && return 0
-      fi
+      if [ "$_wproto" = "udp" ]; then _wp_out=$(netstat -uln 2>/dev/null); else _wp_out=$(netstat -ltn 2>/dev/null); fi
+      printf '%s\n' "$_wp_out" | awk -v p="$_wp" '
+        $1 ~ /^(tcp|udp)/ {
+          col = $4
+          sub(/%.*/, "", col)
+          if (col ~ (":" p "$")) { found = 1; exit }
+        }
+        END { exit !found }
+      ' && return 0
     else
       # 极简系统可能没有 ss/netstat；从内核套接字表检查，不能把“无法检查”当作成功。
       _wp_hex=$(printf '%04X' "$_wp")
@@ -1399,7 +1437,11 @@ _hy_hop_probe() { # _hy_hop_probe <4|6|46>
 # 服务启动前自动打开，服务停止后自动拆掉；重启服务器后跟着服务一起回来。
 install_hop_bin() { # 写出 /usr/local/bin/xray-node-hop。重复运行只覆盖脚本。
   _hb_dir=${XRAY_BIN_DIR:-/usr/local/bin}
-  mkdir -p "$_hb_dir" 2>/dev/null || return 1
+  if [ ! -d "$_hb_dir" ]; then
+    mkdir -p "$_hb_dir" 2>/dev/null || return 1
+    chmod 755 "$_hb_dir" 2>/dev/null || true
+    [ "$_hb_dir" = "/usr/local/bin" ] && chmod 755 /usr/local 2>/dev/null || true
+  fi
   # 先写到临时文件再换上去：巡检每分钟会跑它，不能让正在跑的旧脚本读到写了一半的内容
   cat > "$_hb_dir/xray-node-hop.tmp" <<'HOPEOF' || return 1
 #!/bin/sh
@@ -1421,7 +1463,7 @@ case "$id" in
 esac
 TABLE="xray_node_hop_$id"
 CHAIN="XRAY-NODE-HOP-$id"
-ERRF="${TMPDIR:-/tmp}/xray-node-hop.$$.err"
+ERRF=$(mktemp "${TMPDIR:-/tmp}/xray-node-hop.XXXXXX" 2>/dev/null) || ERRF="${TMPDIR:-/tmp}/xray-node-hop.$$.err"
 trap 'rm -f "$ERRF"' EXIT
 
 _load() {
@@ -1522,6 +1564,7 @@ _ipt_apply() { # _ipt_apply <iptables|ip6tables> <1|0>
 _lock() {
   command -v flock >/dev/null 2>&1 || return 0
   mkdir -p "$STATE_DIR" 2>/dev/null || return 0
+  { true >> "$STATE_DIR/.lock"; } 2>/dev/null || return 0
   exec 9>"$STATE_DIR/.lock" || return 0
   # busybox 的 flock 没有 -w（限时等待），所以自己数：最多等 20 秒，等不到也照常干活
   _lk=0
@@ -1542,7 +1585,7 @@ _down_all() {
 # 依次尝试。成功时 got 记下方式和真正打开的地址族。
 _up() {
   got=""
-  : > "$ERRF"
+  { true > "$ERRF"; } 2>/dev/null || true
   _mods nf_tables nf_nat nft_chain_nat nft_redir nft_fib nft_fib_inet nft_fib_ipv4 nft_fib_ipv6 \
     nft_chain_nat_ipv4 nft_chain_nat_ipv6 nft_redir_ipv4 nft_redir_ipv6 \
     iptable_nat ip6table_nat xt_REDIRECT xt_addrtype
@@ -1660,7 +1703,11 @@ HOPEOF
 # 需要 Linux 4.17 以上的内核（按端口分流是从这一版开始有的）。
 install_route_bin() { # 写出 /usr/local/bin/xray-node-route。重复运行只覆盖脚本。
   _rb_dir=${XRAY_BIN_DIR:-/usr/local/bin}
-  mkdir -p "$_rb_dir" 2>/dev/null || return 1
+  if [ ! -d "$_rb_dir" ]; then
+    mkdir -p "$_rb_dir" 2>/dev/null || return 1
+    chmod 755 "$_rb_dir" 2>/dev/null || true
+    [ "$_rb_dir" = "/usr/local/bin" ] && chmod 755 /usr/local 2>/dev/null || true
+  fi
   # 先写到临时文件再换上去：正在跑的旧脚本不会读到写了一半的内容
   cat > "$_rb_dir/xray-node-route.tmp" <<'ROUTEEOF' || return 1
 #!/bin/sh
@@ -1684,7 +1731,7 @@ case "$act" in
   need) ;;
   *) case "$id" in ''|*[!0-9]*) echo "节点编号不对：$id" >&2; exit 2 ;; esac ;;
 esac
-ERRF="${TMPDIR:-/tmp}/xray-node-route.$$.err"
+ERRF=$(mktemp "${TMPDIR:-/tmp}/xray-node-route.XXXXXX" 2>/dev/null) || ERRF="${TMPDIR:-/tmp}/xray-node-route.$$.err"
 trap 'rm -f "$ERRF"' EXIT
 
 _kw() { # _kw <关键字> <一行 ip 输出>：打印关键字后面的那个词，比如 dev 后面的网卡名
@@ -1744,7 +1791,7 @@ _load() { # 读出 UDP 主端口 port 和要管的地址族 fams
 }
 
 _node_addrs() { # _node_addrs <4|6>：node.txt 里写给客户端的地址
-  sed -n 's/^[^:：]*地址[^:：]*:[[:space:]]*//p' "$NODES_DIR/$id/node.txt" 2>/dev/null | tr -d '[] \r' |
+  awk '/地址/ && index($0, ":") > 0 { sub(/^[^:]*:[[:space:]]*/, ""); print }' "$NODES_DIR/$id/node.txt" 2>/dev/null | tr -d '[] \r' |
     while read -r _a; do
       case "$1:$_a" in
         4:*.*.*.*) case "$_a" in *[!0-9.]*) ;; *) printf '%s\n' "$_a" ;; esac ;;
@@ -1890,6 +1937,7 @@ _sync() {
 _lock() { # 节点启动和巡检可能同时来，排队一个一个改
   command -v flock >/dev/null 2>&1 || return 0
   mkdir -p "$STATE_DIR" 2>/dev/null || return 0
+  { true >> "$STATE_DIR/.lock"; } 2>/dev/null || return 0
   exec 9>"$STATE_DIR/.lock" || return 0
   _lk=0
   while ! flock -n 9 2>/dev/null; do
@@ -1986,7 +2034,11 @@ ROUTEEOF
 # 没有节点需要它时（没开跳跃、也没有要管的证书端口），自动卸掉。
 install_watch_bin() { # 写出 /usr/local/bin/xray-node-watch。重复运行只覆盖脚本。
   _wb_dir=${XRAY_BIN_DIR:-/usr/local/bin}
-  mkdir -p "$_wb_dir" 2>/dev/null || return 1
+  if [ ! -d "$_wb_dir" ]; then
+    mkdir -p "$_wb_dir" 2>/dev/null || return 1
+    chmod 755 "$_wb_dir" 2>/dev/null || true
+    [ "$_wb_dir" = "/usr/local/bin" ] && chmod 755 /usr/local 2>/dev/null || true
+  fi
   # 先写到临时文件再换上去：后台正在跑的巡检不会读到写了一半的脚本
   cat > "$_wb_dir/xray-node-watch.tmp" <<'WATCHEOF' || return 1
 #!/bin/sh
@@ -2080,7 +2132,7 @@ _heal_hop() {
       rm -f "$_hfail"
       _log "节点 $_hid 的端口跳跃规则不见了（多半是防火墙服务重启或重载过），已经补回"
     else
-      : > "$_hfail"
+      { true > "$_hfail"; } 2>/dev/null || true
       _log "节点 $_hid 的端口跳跃规则补不回来：$(printf '%s' "$_herr" | tr '\n' ' ' | cut -c1-300)"
     fi
   done
@@ -2104,7 +2156,7 @@ _heal_route() {
       rm -f "$_rfail"
       _log "节点 $_rid 的回程路由已按现在的网络改好：$("$ROUTE" show "$_rid" 2>/dev/null | tr '\n' ' ' | cut -c1-300)"
     else
-      : > "$_rfail"
+      { true > "$_rfail"; } 2>/dev/null || true
       _log "节点 $_rid 的回程路由没改好：$("$ROUTE" show "$_rid" 2>/dev/null | tr '\n' ' ' | cut -c1-300)"
     fi
   done
@@ -2230,6 +2282,10 @@ _acmesh_renew() { # _acmesh_renew <节点编号>：需要时续期，再复制�
   if ! openssl x509 -checkend "$ACME_WINDOW" -noout -in "$ACMESH_HOME/${_ar_dom}_ecc/fullchain.cer" >/dev/null 2>&1; then
     # 续期（--renew）不会换私钥；不能用 --issue --force，那样会生成新私钥
     # 用申请时记下的 CA（Let's Encrypt）和验证方式
+    # 续期日志超过 256KB 只留最后 200 行，避免反复失败撑爆小硬盘
+    if [ -f "$ACMESH_HOME/renew.log" ] && [ "$(wc -c 2>/dev/null < "$ACMESH_HOME/renew.log" || echo 0)" -gt 262144 ]; then
+      tail -n 200 "$ACMESH_HOME/renew.log" > "$ACMESH_HOME/renew.log.tmp" 2>/dev/null && mv -f "$ACMESH_HOME/renew.log.tmp" "$ACMESH_HOME/renew.log"
+    fi
     "$ACMESH_HOME/acme.sh" --home "$ACMESH_HOME" --renew -d "$_ar_dom" --ecc --force \
       >> "$ACMESH_HOME/renew.log" 2>&1 || { _log "节点 $1 的证书续期没成功，一小时后再试（详情见 $ACMESH_HOME/renew.log）"; return 1; }
   fi
@@ -2254,7 +2310,7 @@ _acme_tick() {
   if [ "$1" != "--now" ] && [ -f "$_at_stamp" ] && [ -n "$(find "$_at_stamp" -mmin -60 2>/dev/null)" ]; then
     return 0
   fi
-  : > "$_at_stamp"
+  { true > "$_at_stamp"; } 2>/dev/null || true
   for _ad in "$NODES_DIR"/*/; do
     # 用 acme.sh 的节点就算没有临时放行端口（端口本来就开着），也要按时续期
     [ -f "${_ad}fw_acme" ] || [ -f "${_ad}acme_sh" ] || continue
@@ -2280,7 +2336,7 @@ _acme_tick() {
 _tick() {
   mkdir -p "$STATE_DIR" 2>/dev/null || return 0
   # 定时器和防火墙钩子同时触发时，只让一个在干活
-  if command -v flock >/dev/null 2>&1; then
+  if command -v flock >/dev/null 2>&1 && { true >> "$STATE_DIR/tick.lock"; } 2>/dev/null; then
     exec 8>"$STATE_DIR/tick.lock"
     flock -n 8 || return 0
   fi
@@ -2311,7 +2367,7 @@ _fw_units_present() { # 打印机器上真的有的防火墙服务
 }
 
 _arm_systemd() {
-  cat > "$SD_DIR/xray-node-watch.service" <<EOF
+  cat > "$SD_DIR/xray-node-watch.service" <<EOF || return 1
 [Unit]
 Description=xray-node watch: restore port-hopping rules, open certificate port when renewing
 After=network.target
@@ -2319,7 +2375,7 @@ After=network.target
 Type=oneshot
 ExecStart=$SELF tick
 EOF
-  cat > "$SD_DIR/xray-node-watch.timer" <<EOF
+  cat > "$SD_DIR/xray-node-watch.timer" <<EOF || return 1
 [Unit]
 Description=Run xray-node watch every minute
 [Timer]
@@ -2336,7 +2392,7 @@ EOF
     # PartOf：防火墙服务重启时，这个小服务也跟着重启（也就是马上巡检一次）。
     # ReloadPropagatedFrom：防火墙服务 reload 时，这里也跟着跑一次。
     # After：等防火墙把它自己的规则写完再补，免得刚补上又被清掉。
-    cat > "$SD_DIR/xray-node-watch-fw.service" <<EOF
+    cat > "$SD_DIR/xray-node-watch-fw.service" <<EOF || return 1
 [Unit]
 Description=Restore xray-node port-hopping rules after the firewall restarts or reloads
 After=${_units}
@@ -2383,7 +2439,7 @@ respawn_max=0'
   else
     _ao_bg='command_background="yes"'
   fi
-  cat > "$INITD/xray-node-watch" <<EOF
+  cat > "$INITD/xray-node-watch" <<EOF || return 1
 #!/sbin/openrc-run
 name="xray-node-watch"
 description="xray-node watch: restore port-hopping rules, open certificate port when renewing"
@@ -2432,20 +2488,25 @@ _arm() {
     _arm_openrc && return 0
   fi
   if [ -d "$CRON_DIR" ] && [ -w "$CRON_DIR" ]; then
-    cat > "$CRON_DIR/xray-node-watch" <<EOF
+    if cat > "$CRON_DIR/xray-node-watch" <<EOF; then
 SHELL=/bin/sh
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 * * * * * root $SELF tick
 EOF
-    chmod 644 "$CRON_DIR/xray-node-watch" 2>/dev/null || true
-    return 0
+      chmod 644 "$CRON_DIR/xray-node-watch" 2>/dev/null || true
+      return 0
+    fi
   fi
   # 什么服务管理器都没有：后台循环。已经在跑就不再开第二个。
   if [ -f "$PIDF" ]; then
     _op=$(tr -d ' \r\n' 2>/dev/null < "$PIDF")
     case "$_op" in ''|*[!0-9]*) ;; *) kill -0 "$_op" 2>/dev/null && return 0 ;; esac
   fi
-  nohup "$SELF" loop >/dev/null 2>&1 &
+  if command -v nohup >/dev/null 2>&1; then
+    nohup "$SELF" loop </dev/null >/dev/null 2>&1 &
+  else
+    ( trap '' HUP; exec "$SELF" loop </dev/null >/dev/null 2>&1 ) &
+  fi
   echo $! > "$PIDF" 2>/dev/null || true
   return 2
 }
@@ -2454,7 +2515,7 @@ _id_ok() { case "$1" in ''|*[!0-9]*) echo "节点编号不对：$1" >&2; exit 2 
 
 case "$1" in
   tick) _tick "$2" ;;
-  arm) _arm; exit $? ;;
+  arm) _arm "$2"; exit $? ;;
   disarm) _disarm ;;
   loop)
     while :; do
@@ -2682,9 +2743,13 @@ _ipv6_rebind_nodes() {
               cp -a "$_cfg" "${_cfg}.bak-ipv6off" || continue
               [ -f "${_d}hop" ] && cp -a "${_d}hop" "${_d}hop.bak-ipv6off" 2>/dev/null
               if _hy_set_listen "$_cfg" "$_newlisten"; then
-                # 端口跳跃也改成只转发 IPv4
+                # 端口跳跃也改成只转发 IPv4（老格式 hop 没有 family= 行时补写）
                 if [ -f "${_d}hop" ]; then
-                  sed 's/^family=.*/family=4/' "${_d}hop" > "${_d}hop.tmp" 2>/dev/null \
+                  if grep -q '^family=' "${_d}hop" 2>/dev/null; then
+                    sed 's/^family=.*/family=4/' "${_d}hop" > "${_d}hop.tmp" 2>/dev/null
+                  else
+                    { cat "${_d}hop"; printf 'family=4\n'; } > "${_d}hop.tmp" 2>/dev/null
+                  fi \
                     && mv -f "${_d}hop.tmp" "${_d}hop" 2>/dev/null \
                     && chmod 600 "${_d}hop" 2>/dev/null || rm -f "${_d}hop.tmp"
                 fi
@@ -2986,7 +3051,11 @@ _choose_node_kind() {
 #   xray-node-expire-loop 没有 systemd/cron 的机器上，每分钟检查一次
 install_expire_bins() { # 写出到点删除脚本和启动包装。重复运行只覆盖脚本，不动节点。
   _eb_bin=${XRAY_BIN_DIR:-/usr/local/bin}
-  mkdir -p "$_eb_bin" 2>/dev/null || return 1
+  if [ ! -d "$_eb_bin" ]; then
+    mkdir -p "$_eb_bin" 2>/dev/null || return 1
+    chmod 755 "$_eb_bin" 2>/dev/null || true
+    [ "$_eb_bin" = "/usr/local/bin" ] && chmod 755 /usr/local 2>/dev/null || true
+  fi
   # 都先写到临时文件再换上去：定时器每分钟会跑 xray-node-expire，不能让它读到写了一半的脚本
   cat > "$_eb_bin/xray-node-expire.tmp" <<'EXPEOF' || return 1
 #!/bin/sh
@@ -3052,11 +3121,14 @@ _del_fw() {
     if [ "$_fipt" = "1" ] && command -v "$_fipbin" >/dev/null 2>&1; then
       if [ "$_ffamily" = "6" ]; then _fipt_v6=1; else _fipt_v4=1; fi
       if [ "$_oldfmt" = "1" ]; then
-        while "$_fipbin" -C INPUT -p "$_fproto" --dport "$_fport" -j ACCEPT >/dev/null 2>&1; do
-          "$_fipbin" -D INPUT -p "$_fproto" --dport "$_fport" -j ACCEPT >/dev/null 2>&1 || break
+        while "$_fipbin" -w -C INPUT -p "$_fproto" --dport "$_fport" -j ACCEPT >/dev/null 2>&1 \
+          || "$_fipbin" -C INPUT -p "$_fproto" --dport "$_fport" -j ACCEPT >/dev/null 2>&1; do
+          "$_fipbin" -w -D INPUT -p "$_fproto" --dport "$_fport" -j ACCEPT >/dev/null 2>&1 \
+            || "$_fipbin" -D INPUT -p "$_fproto" --dport "$_fport" -j ACCEPT >/dev/null 2>&1 || break
         done
       else
-        "$_fipbin" -D INPUT -p "$_fproto" --dport "$_fport" -j ACCEPT >/dev/null 2>&1 || true
+        "$_fipbin" -w -D INPUT -p "$_fproto" --dport "$_fport" -j ACCEPT >/dev/null 2>&1 \
+          || "$_fipbin" -D INPUT -p "$_fproto" --dport "$_fport" -j ACCEPT >/dev/null 2>&1 || true
       fi
     fi
   done < "$1"
@@ -3879,6 +3951,8 @@ _disarm() {
 }
 
 _arm() {
+  _arm_restart=0
+  [ "$1" = "--restart" ] && _arm_restart=1
   if ! _needed; then
     _disarm
     return 0
@@ -3897,6 +3971,9 @@ WantedBy=multi-user.target
 EOF
     chmod 644 "$SD_DIR/xray-node-limit.service" 2>/dev/null || true
     systemctl daemon-reload >/dev/null 2>&1 || true
+    if [ "$_arm_restart" = "1" ] && systemctl is-active --quiet xray-node-limit.service 2>/dev/null; then
+      systemctl restart xray-node-limit.service >/dev/null 2>&1 && return 0
+    fi
     systemctl enable --now xray-node-limit.service >/dev/null 2>&1 && return 0
   fi
   if command -v rc-update >/dev/null 2>&1 && [ -d "$INITD" ] && [ -w "$INITD" ]; then
@@ -3919,7 +3996,11 @@ depend() { after net firewall; }
 EOF
     chmod 755 "$INITD/xray-node-limit"
     rc-update add xray-node-limit default >/dev/null 2>&1 || true
-    rc-service xray-node-limit status >/dev/null 2>&1 || rc-service xray-node-limit start >/dev/null 2>&1 || true
+    if [ "$_arm_restart" = "1" ] && rc-service xray-node-limit status >/dev/null 2>&1; then
+      rc-service xray-node-limit restart >/dev/null 2>&1 || true
+    else
+      rc-service xray-node-limit status >/dev/null 2>&1 || rc-service xray-node-limit start >/dev/null 2>&1 || true
+    fi
     return 0
   fi
   if [ -d "$CRON_DIR" ] && [ -w "$CRON_DIR" ]; then
@@ -3930,8 +4011,16 @@ PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 * * * * * root $SELF ensure
 EOF
     chmod 644 "$CRON_DIR/xray-node-limit" 2>/dev/null || true
+    if [ "$_arm_restart" = "1" ] && _loop_alive; then
+      kill "$(tr -d ' \r\n' < "$PIDF")" >/dev/null 2>&1 || true
+      rm -f "$PIDF"
+    fi
     _ensure
     return 0
+  fi
+  if [ "$_arm_restart" = "1" ] && _loop_alive; then
+    kill "$(tr -d ' \r\n' < "$PIDF")" >/dev/null 2>&1 || true
+    rm -f "$PIDF"
   fi
   _ensure
   return 2
@@ -3952,7 +4041,7 @@ case "$1" in
     done
     ;;
   ensure) _needed && _ensure ;;
-  arm) _arm; exit $? ;;
+  arm) _arm "$2"; exit $? ;;
   disarm) _disarm ;;
   clear) _id_ok "$2"; _clear "$2" ;;
   status) _id_ok "$2"; _status "$2" ;;
@@ -3969,7 +4058,7 @@ LIMITEOF
 # 有节点设了设备数就挂上后台服务，没有就卸掉
 arm_device_limit() {
   install_limit_bin || { warn "设备数限制小程序没写进去：设了设备数的节点暂时不限制"; return 0; }
-  "${XRAY_BIN_DIR:-/usr/local/bin}/xray-node-limit" arm
+  "${XRAY_BIN_DIR:-/usr/local/bin}/xray-node-limit" arm --restart
   if [ $? -eq 2 ]; then
     warn "这台机器没有 systemd、OpenRC 或 cron，设备数限制先在后台跑着。服务器重启后，请再运行一次安装脚本。"
   fi
@@ -4003,11 +4092,13 @@ _write_gl_cmd() {
 #!/bin/sh
 # xray-node-gl：输入 gl 打开节点主菜单。由一键安装脚本写入，卸载节点时一起删除。
 PATH="${PATH:+$PATH:}/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"; export PATH
-if [ "$(id -u)" -ne 0 ] && [ -f "$0" ]; then
-  if command -v sudo >/dev/null 2>&1; then
-    exec sudo sh "$0" "$@"
-  elif command -v doas >/dev/null 2>&1; then
-    exec doas sh "$0" "$@"
+if [ "$(id -u)" -ne 0 ]; then
+  if [ -f "$0" ]; then
+    if command -v sudo >/dev/null 2>&1; then
+      exec sudo sh "$0" "$@"
+    elif command -v doas >/dev/null 2>&1; then
+      exec doas sh "$0" "$@"
+    fi
   fi
   echo "请用 root 用户运行（root 下直接运行，或在命令前加 sudo / 用 su - 切到 root）" >&2
   exit 1
@@ -4066,11 +4157,13 @@ cat > /usr/local/bin/jiedian <<'JDEOF'
 # 输入 jiedian all：显示每个节点的完整参数（端口、密码、Surge / Clash 配置等）
 PATH="${PATH:+$PATH:}/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 export PATH
-if [ "$(id -u)" -ne 0 ] && [ -f "$0" ]; then
-  if command -v sudo >/dev/null 2>&1; then
-    exec sudo sh "$0" "$@"
-  elif command -v doas >/dev/null 2>&1; then
-    exec doas sh "$0" "$@"
+if [ "$(id -u)" -ne 0 ]; then
+  if [ -f "$0" ]; then
+    if command -v sudo >/dev/null 2>&1; then
+      exec sudo sh "$0" "$@"
+    elif command -v doas >/dev/null 2>&1; then
+      exec doas sh "$0" "$@"
+    fi
   fi
   echo "请用 root 用户运行（root 下直接运行，或在命令前加 sudo / 用 su - 切到 root）" >&2
   exit 1
@@ -4137,11 +4230,13 @@ cat > /usr/local/bin/shanjiedian <<'XZEOF'
 # 输入 shanjiedian，进入节点管理：查看节点、删除单个节点、限制节点能连几台设备，或全部卸载
 PATH="${PATH:+$PATH:}/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 export PATH
-if [ "$(id -u)" -ne 0 ] && [ -f "$0" ]; then
-  if command -v sudo >/dev/null 2>&1; then
-    exec sudo sh "$0" "$@"
-  elif command -v doas >/dev/null 2>&1; then
-    exec doas sh "$0" "$@"
+if [ "$(id -u)" -ne 0 ]; then
+  if [ -f "$0" ]; then
+    if command -v sudo >/dev/null 2>&1; then
+      exec sudo sh "$0" "$@"
+    elif command -v doas >/dev/null 2>&1; then
+      exec doas sh "$0" "$@"
+    fi
   fi
   echo "请用 root 用户运行（root 下直接运行，或在命令前加 sudo / 用 su - 切到 root）" >&2
   exit 1
@@ -4211,12 +4306,15 @@ _del_fw_rules() {
     if [ "$_fipt" = "1" ] && command -v "$_fipbin" >/dev/null 2>&1; then
       if [ "$_ffamily" = "6" ]; then _fipt_v6=1; else _fipt_v4=1; fi
       if [ "$_oldfmt" = "1" ]; then
-        while "$_fipbin" -C INPUT -p "$_fproto" --dport "$_fport" -j ACCEPT >/dev/null 2>&1; do
-          "$_fipbin" -D INPUT -p "$_fproto" --dport "$_fport" -j ACCEPT >/dev/null 2>&1 || break
+        while "$_fipbin" -w -C INPUT -p "$_fproto" --dport "$_fport" -j ACCEPT >/dev/null 2>&1 \
+          || "$_fipbin" -C INPUT -p "$_fproto" --dport "$_fport" -j ACCEPT >/dev/null 2>&1; do
+          "$_fipbin" -w -D INPUT -p "$_fproto" --dport "$_fport" -j ACCEPT >/dev/null 2>&1 \
+            || "$_fipbin" -D INPUT -p "$_fproto" --dport "$_fport" -j ACCEPT >/dev/null 2>&1 || break
         done
       else
         # 新格式：这条规则是我们加的，只删一条；用户后来手加的相同规则不动
-        "$_fipbin" -D INPUT -p "$_fproto" --dport "$_fport" -j ACCEPT >/dev/null 2>&1
+        "$_fipbin" -w -D INPUT -p "$_fproto" --dport "$_fport" -j ACCEPT >/dev/null 2>&1 \
+          || "$_fipbin" -D INPUT -p "$_fproto" --dport "$_fport" -j ACCEPT >/dev/null 2>&1 || true
       fi
     fi
     # 装的时候一条防火墙规则都没加（比如容器里改不了防火墙），就别说撤销了
@@ -4316,7 +4414,8 @@ _uninstall_all() {
     rc-update del xray-node-expire default >/dev/null 2>&1
   fi
   if [ -f /run/xray-node-expire.pid ]; then
-    kill "$(tr -d ' \r\n' < /run/xray-node-expire.pid)" >/dev/null 2>&1
+    _ep=$(tr -d ' \r\n' < /run/xray-node-expire.pid 2>/dev/null)
+    case "$_ep" in ''|*[!0-9]*) ;; *) kill "$_ep" >/dev/null 2>&1 || true ;; esac
     rm -f /run/xray-node-expire.pid
   fi
   rm -f /etc/systemd/system/xray-node@.service /etc/systemd/system/singbox-node@.service \
@@ -4774,7 +4873,10 @@ start_pre() {
             rm -f "\$pidfile"
         fi
     fi
-    checkpath -f -m 0644 -o root:root "\$output_log"
+    checkpath -f -m 0600 -o root:root "\$output_log"
+    if [ -f "\$output_log" ] && [ "\$(wc -c 2>/dev/null < "\$output_log" || echo 0)" -gt 1048576 ]; then
+        tail -n 200 "\$output_log" > "\$output_log.tmp" 2>/dev/null && mv -f "\$output_log.tmp" "\$output_log" && chmod 600 "\$output_log" 2>/dev/null || true
+    fi
     # 端口跳跃：启动前打开转发（没开跳跃的节点什么都不做）
     ${_si_rc_hop_up}
     # WireGuard 落地：装了 wg-luodi 时，让它看看这个节点的端口要不要走 WireGuard（没装就跳过）
@@ -4803,18 +4905,23 @@ RCEOF
   else
     warn "没找到 systemd/OpenRC，改用后台方式启动（重启后需手动再跑一次脚本）"
     if [ "$_si_core" = "hysteria" ]; then
-      _hy_export_env
       /usr/local/bin/xray-node-hop up "$_si_id" >/dev/null 2>&1 || true
-    elif [ "$LOW_MEM" = "1" ]; then
-      export GOGC=30
     fi
     # WireGuard 落地：装了 wg-luodi 时先让它改好配置（没装就跳过）
     [ -x /usr/local/bin/wg-luodi ] && /usr/local/bin/wg-luodi hook "$_si_id" >/dev/null 2>&1 || true
     /usr/local/bin/xray-node-route up "$_si_id" >/dev/null 2>&1 || true
     pkill -f "$_si_cfg" >/dev/null 2>&1
-    # _si_args 故意不加引号，拆成多个参数
-    # shellcheck disable=SC2086
-    nohup $_si_bin $_si_args >/var/log/xray-node-${_si_id}.log 2>&1 &
+    # 子 shell 隔离环境变量，避免 _hy_export_env 的 GOMEMLIMIT 泄漏给后续其它内核
+    (
+      if [ "$_si_core" = "hysteria" ]; then
+        _hy_export_env
+      elif [ "$LOW_MEM" = "1" ]; then
+        export GOGC=30
+      fi
+      # _si_args 故意不加引号，拆成多个参数
+      # shellcheck disable=SC2086
+      nohup $_si_bin $_si_args </dev/null >/var/log/xray-node-${_si_id}.log 2>&1 &
+    )
     sleep 1
     info "节点 $_si_id 已在后台启动"
   fi
@@ -5804,7 +5911,13 @@ _quic_unblock_all() {
         warn "节点 $_qu_id 去掉服务器端拦 QUIC 后配置校验没通过，保持原样"
         continue
       elif cp -a "$_qu_cfg" "${_qu_cfg}.bak-quic"; then
-        cat "$_qu_new" > "$_qu_cfg" && rm -f "$_qu_new"
+        if ! cat "$_qu_new" > "$_qu_cfg"; then
+          mv -f "${_qu_cfg}.bak-quic" "$_qu_cfg" 2>/dev/null || true
+          rm -f "$_qu_new"
+          warn "节点 $_qu_id 写入新配置失败（磁盘满了？），已保留原配置"
+          continue
+        fi
+        rm -f "$_qu_new"
         _svc_restart "$_qu_id"
         _qu_port=""; _qu_proto="tcp"
         if _qu_pp=$(_node_port "$_qu_id"); then _qu_port=${_qu_pp%% *}; _qu_proto=${_qu_pp#* }; fi
@@ -5883,8 +5996,8 @@ _hy_fix_existing_ipv6() {
   # 改完端口没起来就把配置改回去，避免把正在用的节点弄断。
   # 只有内网 IPv6（fd 开头，NAT 小鸡）也改：外网 IPv6 转发进来时落在内网地址上，节点不听 IPv6 就收不到。
   # 这种情况下不往分享链接里加 IPv6 地址（内网地址外面连不到），端口跳跃也照旧只转发 IPv4。
+  _v6_listen_ok || return 0
   _hy6=$(_hy_local_ipv6) || _hy6=""
-  [ -n "$_hy6" ] || _v6_listen_ok || return 0
   for _hd in /etc/xray-node/nodes/*/; do
     [ -f "${_hd}core" ] && [ -f "${_hd}config.yaml" ] || continue
     [ "$(tr -d ' \r\n' < "${_hd}core")" = "hysteria" ] || continue
@@ -6142,8 +6255,8 @@ _latest_tag_web() { # _latest_tag_web <owner/repo> [镜像前缀]
   _ltw_url=""
   if command -v curl >/dev/null 2>&1; then
     _ltw_url=$(curl -fsSLI -o /dev/null -w '%{url_effective}' --max-time 20 --connect-timeout 15 "$_ltw_page" 2>/dev/null)
-  elif command -v wget >/dev/null 2>&1; then
-    _ltw_url=$(wget -S --spider -T 20 "$_ltw_page" 2>&1 | awk 'tolower($1) == "location:" { u = $2 } END { print u }')
+  elif command -v wget >/dev/null 2>&1 && wget -V 2>&1 | grep -q "GNU Wget"; then
+    _ltw_url=$(wget -S --spider -T 20 -t 2 "$_ltw_page" 2>&1 | awk 'tolower($1) == "location:" { u = $2 } END { print u }')
   fi
   case "$_ltw_url" in
     */releases/tag/*) printf '%s' "${_ltw_url##*/releases/tag/}" | tr -d '\r' ;;
@@ -6245,7 +6358,7 @@ drop_page_cache() {
 
 # 上次安装失败会把几十 MB 的安装包留在临时目录。1GB 硬盘上这些残留会让下一次装直接写满。
 recover_disk_space() {
-  rm -rf /var/tmp/xray-node-dl "$HOME/xray-node-dl" /tmp/xray-node-dl 2>/dev/null
+  rm -rf /var/tmp/xray-node-dl /var/tmp/xray-node-dl.* "$HOME/xray-node-dl" "$HOME"/xray-node-dl.* /tmp/xray-node-dl /tmp/xray-node-dl.* 2>/dev/null
   rm -f /usr/local/bin/sing-box.new /usr/local/bin/xray.new /usr/local/bin/hysteria.new \
     /usr/local/bin/snell-server-v5.new /usr/local/bin/snell-server-v6.new 2>/dev/null
   _rdf=$(_disk_free_mb /)
@@ -6262,6 +6375,7 @@ _fstab_append_swap() {
     _fs_dir=$(dirname "$_fs_file")
     [ -w "$_fs_dir" ] || return 0
     touch "$_fs_file" 2>/dev/null || return 0
+    chmod 644 "$_fs_file" 2>/dev/null || true
   fi
   [ -w "$_fs_file" ] || return 0
   _fs_key='/xray-node.swap none swap sw 0 0'
@@ -6319,6 +6433,9 @@ prepare_low_memory() {
         [ -d /etc/sysctl.d ] || { mkdir -p /etc/sysctl.d 2>/dev/null && chmod 755 /etc/sysctl.d 2>/dev/null; }
         printf 'vm.overcommit_memory=1\n' > /etc/sysctl.d/99-xray-node-overcommit.conf 2>/dev/null
         chmod 644 /etc/sysctl.d/99-xray-node-overcommit.conf 2>/dev/null || true
+        if [ -x /etc/init.d/sysctl ] && command -v rc-update >/dev/null 2>&1; then
+          rc-update add sysctl boot >/dev/null 2>&1 || true
+        fi
         info "已放开内存申请限制（小内存机器需要这一步）"
       fi
     fi
@@ -6537,25 +6654,19 @@ _dl_xray_inner() { # 下载并安装 Xray 内核；FORCE_DL=1 时即使已存在
     # 磁盘上已有完整可用的包就直接用（上次下载完但被中断的情况，不用重新下载）；
     # 更新模式（FORCE_DL=1）不走这里，必须拉最新版。
     # 但缓存的包可能是几个月前的旧版本：验一下版本，旧了就重新下，别装个过期内核
+    _xasset="Xray-linux-${XARCH}.zip"
+    _xver=$(_latest_tag "XTLS/Xray-core") || _xver=""
     _reuse=0
-    if [ "$FORCE_DL" != "1" ] && [ -s "$DL_DIR/xray.zip" ] && unzip -t -q "$DL_DIR/xray.zip" >/dev/null 2>&1; then
-      rm -rf "$DL_DIR/xray-ver" && mkdir -p "$DL_DIR/xray-ver"
-      if unzip -o -q "$DL_DIR/xray.zip" -d "$DL_DIR/xray-ver" xray 2>/dev/null \
-         && [ -x "$DL_DIR/xray-ver/xray" ] \
-         && _cached_ver_ok "$DL_DIR/xray-ver/xray" "XTLS/Xray-core"; then
-        _reuse=1
-        info "安装包已在本地且是最新版，直接使用（跳过下载）"
-      else
-        info "本地安装包不是最新版，重新下载…"
-      fi
-      rm -rf "$DL_DIR/xray-ver"
+    if [ "$FORCE_DL" != "1" ] && [ -n "$_xver" ] && [ -s "$DL_DIR/xray.zip" ] \
+       && unzip -t -q "$DL_DIR/xray.zip" >/dev/null 2>&1 \
+       && _verify_dl "$DL_DIR/xray.zip" "XTLS/Xray-core" "v${_xver}" "$_xasset" >/dev/null 2>&1; then
+      _reuse=1
+      info "安装包已在本地且通过官方校验，直接使用（跳过下载）"
     fi
     if [ "$_reuse" = "0" ]; then
       rm -f "$DL_DIR/xray.zip"
-      _xasset="Xray-linux-${XARCH}.zip"
       _dl_ok=0
       _GH_VIA=direct
-      _xver=$(_latest_tag "XTLS/Xray-core") || _xver=""
       # 路线 A：GitHub API（api.github.com 稳，302 跳到 release-assets 下得快）
       info "尝试下载：GitHub API"
       if gh_api_dl "XTLS/Xray-core" "$_xasset" "$DL_DIR/xray.zip"; then
@@ -6574,20 +6685,22 @@ _dl_xray_inner() { # 下载并安装 Xray 内核；FORCE_DL=1 时即使已存在
           _dl_ok=1
         fi
       fi
-      [ "$_dl_ok" -eq 1 ] || die "Xray 下载失败：到 GitHub 的网络不稳定，稍等几分钟后重跑脚本试试$(_gh_hint)"
+      [ "$_dl_ok" -eq 1 ] || { rm -rf "$DL_DIR"; die "Xray 下载失败：到 GitHub 的网络不稳定，稍等几分钟后重跑脚本试试$(_gh_hint)"; }
       # 官方每个包都有 .dgst 校验文件，SHA256 对不上就不装
       if [ -n "$_xver" ]; then
         _verify_dl "$DL_DIR/xray.zip" "XTLS/Xray-core" "v${_xver}" "$_xasset" \
-          || die "Xray 安装包校验没通过，已停止。请稍后重跑脚本"
+          || { rm -rf "$DL_DIR"; die "Xray 安装包校验没通过，已停止。请稍后重跑脚本"; }
+      else
+        warn "不知道 Xray 最新版本号，取不到官方校验值，改为只检查程序能不能运行"
       fi
     fi
     # 完整性校验：包坏了直接报错，不往下装半截文件
-    unzip -t -q "$DL_DIR/xray.zip" >/dev/null 2>&1 || { rm -f "$DL_DIR/xray.zip"; die "下载的安装包已损坏，请重跑脚本重新下载"; }
+    unzip -t -q "$DL_DIR/xray.zip" >/dev/null 2>&1 || { rm -rf "$DL_DIR"; die "下载的安装包已损坏，请重跑脚本重新下载"; }
     # 先装到临时名、验明能跑再原子替换：更新模式下旧内核一直可用，直到新内核确认没问题
     rm -f "${XRAY_BIN}.new"
     if _unpack_drip zip "$DL_DIR/xray.zip" xray "${XRAY_BIN}.new"; then
       # 小内存机器：边解压边落盘，直接写到目标位置，不再多拷一份 36MB
-      chmod 0755 "${XRAY_BIN}.new" || { rm -f "${XRAY_BIN}.new"; die "安装 Xray 失败"; }
+      chmod 0755 "${XRAY_BIN}.new" || { rm -rf "$DL_DIR"; rm -f "${XRAY_BIN}.new"; die "安装 Xray 失败"; }
     else
       rm -rf "$DL_DIR/xray-dl" && mkdir -p "$DL_DIR/xray-dl"
       _pace_start
@@ -6625,36 +6738,30 @@ _dl_singbox_inner() { # 下载并安装 sing-box 内核；FORCE_DL=1 时即使�
   else
     DL_DIR=$(pick_dldir) || die "找不到可写的下载目录"
     _ver=$(_latest_tag "SagerNet/sing-box") \
-      || die "获取 sing-box 最新版本失败，检查服务器能否访问 github.com$(_gh_hint)"
-    # 磁盘上已有完整可用的包就直接用（上次下载完但被中断的情况，不用重新下载）；
+      || { rm -rf "$DL_DIR"; die "获取 sing-box 最新版本失败，检查服务器能否访问 github.com$(_gh_hint)"; }
+    # 候选包名：Alpine 先 musl 再 generic；其它系统先 generic 再 glibc。
+    # generic 是官方长期提供的传统包，兼容性最稳；显式 libc 后缀包作兜底
+    # （防官方某天改名或下掉某一版）
+    if [ -f /etc/alpine-release ]; then
+      _sb_cands="sing-box-${_ver}-linux-${MACH}-musl.tar.gz sing-box-${_ver}-linux-${MACH}.tar.gz"
+    else
+      _sb_cands="sing-box-${_ver}-linux-${MACH}.tar.gz sing-box-${_ver}-linux-${MACH}-glibc.tar.gz"
+    fi
+    # 磁盘上已有完整可用的包时，必须先通过官方 SHA256 校验才复用（绝不在校验前解压运行）；
     # 更新模式（FORCE_DL=1）不走这里，必须拉最新版。
-    # 但缓存的包可能是几个月前的旧版本：验一下版本，旧了就重新下，别装个过期内核
     _reuse=0
     if [ "$FORCE_DL" != "1" ] && [ -s "$DL_DIR/sb.tar.gz" ] && tar tzf "$DL_DIR/sb.tar.gz" >/dev/null 2>&1; then
-      rm -rf "$DL_DIR/sb-ver" && mkdir -p "$DL_DIR/sb-ver"
-      _sb_ver_inner=$(tar tzf "$DL_DIR/sb.tar.gz" 2>/dev/null | head -1 | cut -d/ -f1)
-      if [ -n "$_sb_ver_inner" ] \
-         && tar xzf "$DL_DIR/sb.tar.gz" -C "$DL_DIR/sb-ver" 2>/dev/null \
-         && [ -x "$DL_DIR/sb-ver/${_sb_ver_inner}/sing-box" ] \
-         && _cached_ver_ok "$DL_DIR/sb-ver/${_sb_ver_inner}/sing-box" "SagerNet/sing-box" "$_ver"; then
-        _reuse=1
-        info "安装包已在本地且是最新版，直接使用（跳过下载）"
-      else
-        info "本地安装包不是最新版，重新下载…"
-      fi
-      rm -rf "$DL_DIR/sb-ver"
+      for _cand in $_sb_cands; do
+        if _verify_dl "$DL_DIR/sb.tar.gz" "SagerNet/sing-box" "v${_ver}" "$_cand" >/dev/null 2>&1; then
+          _reuse=1
+          info "安装包已在本地且通过官方校验，直接使用（跳过下载）"
+          break
+        fi
+      done
     fi
     if [ "$_reuse" = "0" ]; then
       rm -f "$DL_DIR/sb.tar.gz"
       _dl_ok=0
-      # 候选包名：Alpine 先 musl 再 generic；其它系统先 generic 再 glibc。
-      # generic 是官方长期提供的传统包，兼容性最稳；显式 libc 后缀包作兜底
-      # （防官方某天改名或下掉某一版）
-      if [ -f /etc/alpine-release ]; then
-        _sb_cands="sing-box-${_ver}-linux-${MACH}-musl.tar.gz sing-box-${_ver}-linux-${MACH}.tar.gz"
-      else
-        _sb_cands="sing-box-${_ver}-linux-${MACH}.tar.gz sing-box-${_ver}-linux-${MACH}-glibc.tar.gz"
-      fi
       _GH_VIA=direct
       for _cand in $_sb_cands; do
         info "尝试下载：${_cand}"
@@ -6674,13 +6781,13 @@ _dl_singbox_inner() { # 下载并安装 sing-box 内核；FORCE_DL=1 时即使�
         warn "这个包名下载失败，换下一个包名试试…"
         rm -f "$DL_DIR/sb.tar.gz"
       done
-      [ "$_dl_ok" -eq 1 ] || die "sing-box 下载失败：到 GitHub 的网络不稳定，稍等几分钟后重跑脚本试试$(_gh_hint)"
+      [ "$_dl_ok" -eq 1 ] || { rm -rf "$DL_DIR"; die "sing-box 下载失败：到 GitHub 的网络不稳定，稍等几分钟后重跑脚本试试$(_gh_hint)"; }
       # sing-box 没有单独的校验文件，用 GitHub API 给的 sha256（digest）对一遍
       _verify_dl "$DL_DIR/sb.tar.gz" "SagerNet/sing-box" "v${_ver}" "$_cand" \
-        || die "sing-box 安装包校验没通过，已停止。请稍后重跑脚本"
+        || { rm -rf "$DL_DIR"; die "sing-box 安装包校验没通过，已停止。请稍后重跑脚本"; }
     fi
     # 完整性校验：包坏了直接报错，不往下装半截文件
-    tar tzf "$DL_DIR/sb.tar.gz" >/dev/null 2>&1 || { rm -f "$DL_DIR/sb.tar.gz"; die "下载的安装包已损坏，请重跑脚本重新下载"; }
+    tar tzf "$DL_DIR/sb.tar.gz" >/dev/null 2>&1 || { rm -rf "$DL_DIR"; die "下载的安装包已损坏，请重跑脚本重新下载"; }
     # 包内顶层目录名跟包名走（不同候选包名目录名不同），动态探测，不写死
     _sb_inner=$(tar tzf "$DL_DIR/sb.tar.gz" 2>/dev/null | head -1 | cut -d/ -f1)
     [ -n "$_sb_inner" ] || { rm -rf "$DL_DIR"; die "解压后没找到 sing-box 文件"; }
@@ -6688,7 +6795,7 @@ _dl_singbox_inner() { # 下载并安装 sing-box 内核；FORCE_DL=1 时即使�
     rm -f "${SB_BIN}.new"
     if _unpack_drip tgz "$DL_DIR/sb.tar.gz" "${_sb_inner}/sing-box" "${SB_BIN}.new"; then
       # 小内存机器：边解压边落盘，直接写到目标位置
-      chmod 0755 "${SB_BIN}.new" || { rm -f "${SB_BIN}.new"; die "安装 sing-box 失败"; }
+      chmod 0755 "${SB_BIN}.new" || { rm -rf "$DL_DIR"; rm -f "${SB_BIN}.new"; die "安装 sing-box 失败"; }
     else
       rm -rf "$DL_DIR/sb-dl" && mkdir -p "$DL_DIR/sb-dl"
       _pace_start
@@ -6848,7 +6955,7 @@ _dl_snell_inner() { # _dl_snell_inner <5|6>
   rm -f "$_sn_zip"
   info "尝试下载：${_sn_url}"
   if ! _http_save "$_sn_url" "$_sn_zip" || [ ! -s "$_sn_zip" ]; then
-    rm -f "$_sn_zip"
+    rm -rf "$DL_DIR"
     if _no_ipv4_route; then
       die "Snell v${_sn_maj} 下载失败：这台机器没有 IPv4，而 dl.nssurge.com 只有 IPv4 地址，临时 NAT64 也没连上。请先加 IPv4 出口（WARP）或换用其它协议。"
     fi
@@ -6857,12 +6964,12 @@ _dl_snell_inner() { # _dl_snell_inner <5|6>
   if _sn_want=$(_snell_expect_sum "$_sn_ver" "$_sn_arch"); then
     _sn_got_sum=$(_sha256_of "$_sn_zip")
     if [ -n "$_sn_got_sum" ] && [ "$_sn_got_sum" != "$_sn_want" ]; then
-      rm -f "$_sn_zip"
+      rm -rf "$DL_DIR"
       die "下载的 snell-server-v${_sn_ver}-linux-${_sn_arch}.zip SHA256 校验没通过，已删除，不安装。"
     fi
     [ -n "$_sn_got_sum" ] && info "SHA256 校验通过：snell-server-v${_sn_ver}-linux-${_sn_arch}.zip"
   fi
-  unzip -t -q "$_sn_zip" >/dev/null 2>&1 || { rm -f "$_sn_zip"; die "下载的 Snell 安装包已损坏，请重跑脚本重新下载"; }
+  unzip -t -q "$_sn_zip" >/dev/null 2>&1 || { rm -rf "$DL_DIR"; die "下载的 Snell 安装包已损坏，请重跑脚本重新下载"; }
   rm -rf "$DL_DIR/snell-dl" && mkdir -p "$DL_DIR/snell-dl"
   rm -f "${_sn_bin}.new"
   _pace_start
@@ -7100,13 +7207,15 @@ if [ -f /etc/xray-node/node.txt ] && [ ! -d /etc/xray-node/nodes ]; then
       sleep 1
       _svc_install 1
       _m_new_ok=1
-      if [ "$_m_manager" = systemd ]; then
-        case "$_m_core" in sing-box) _m_new_unit=singbox-node@1 ;; *) _m_new_unit=xray-node@1 ;; esac
-        systemctl is-active --quiet "$_m_new_unit" || _m_new_ok=0
-      else
-        rc-service xray-node-1 status >/dev/null 2>&1 || _m_new_ok=0
-      fi
       wait_for_port "$_m_port" "$_m_proto" 15 || _m_new_ok=0
+      if [ "$_m_new_ok" = 1 ]; then
+        if [ "$_m_manager" = systemd ]; then
+          case "$_m_core" in sing-box) _m_new_unit=singbox-node@1 ;; *) _m_new_unit=xray-node@1 ;; esac
+          systemctl is-active --quiet "$_m_new_unit" || _m_new_ok=0
+        else
+          rc-service xray-node-1 status >/dev/null 2>&1 || _m_new_ok=0
+        fi
+      fi
       if [ "$_m_new_ok" = 1 ]; then
         if [ "$_m_manager" = systemd ]; then
           systemctl disable "$_m_core" >/dev/null 2>&1
@@ -7207,7 +7316,7 @@ NODE_DIR=/etc/xray-node/nodes/$NODE_ID
 # ---------- 2. 装依赖（缺啥装啥，都有就直接跳过） ----------
 # 依赖 = 脚本要用到的系统工具，这里主要是下载用的 curl（或 wget）。用系统自带的软件管理器安装。
 step "[准备] 检查系统工具…"
-_dep_log="/tmp/xray-dep-apt.log"
+_dep_log=$(mktemp "${TMPDIR:-/tmp}/xray-dep-apt.XXXXXX" 2>/dev/null) || _dep_log="/tmp/xray-dep-apt.$$.log"
 # _apt_do <描述> <单次超时秒> -- <apt-get 参数…>
 # 刚开机的机器常被系统自动更新占着 dpkg 锁：不等锁就硬装会白白超时失败。
 # 这里检测到锁就等 20 秒重试并报进度，而不是静默卡死。
@@ -7277,13 +7386,16 @@ _apt_do() {
     wait "$_apt_pid" 2>/dev/null
     _apt_rc=$(cat "$_dep_log.rc" 2>/dev/null); rm -f "$_dep_log.rc"
     if [ "$_apt_rc" = "0" ]; then return 0; fi
-    # 超时杀在 dpkg 中间，或下一次 apt 已报 interrupted：先修复再重试。
-    # 这条路径也必须计入 _an，否则会在反复 interrupted 时死循环。
-    if [ "$_apt_rc" = "124" ] || grep -qi "dpkg was interrupted" "$_dep_log" 2>/dev/null; then
+    # 仅在确实报 dpkg interrupted 时修复并重试；纯网络超时（124）直接返回让 _pkg_add 尽快切换 IPv4，
+    # 且修复输出不覆盖 $_dep_log，保留 apt-get 的真实报错给 _dep_fail 展示。
+    if grep -qi "dpkg was interrupted" "$_dep_log" 2>/dev/null; then
       _an=$((_an + 1))
-      printf "检测到安装被打断或超时，正在修复（%s/10）…\n" "$_an"
-      _timeout_cmd 120 dpkg --configure -a >"$_dep_log" 2>&1 || true
+      printf "检测到上次安装被打断，正在修复（%s/10）…\n" "$_an"
+      _timeout_cmd 120 dpkg --configure -a >>"$_dep_log" 2>&1 || true
       continue
+    fi
+    if [ "$_apt_rc" = "124" ]; then
+      return 1
     fi
     if grep -qiE "could not get lock|unable to lock|waiting for.*lock" "$_dep_log" 2>/dev/null; then
       _an=$((_an + 1))
@@ -7333,6 +7445,7 @@ _pkg_add() { # _pkg_add 描述 包名…
     _apt_do "$_pa_desc" 300 -- install -y -qq "$@" \
       || _apt_do "${_pa_desc}（改走 IPv4）" 300 -- -o Acquire::ForceIPv4=true install -y "$@" \
       || _dep_fail
+    rm -f "$_dep_log" "$_dep_log.rc"
     unset DEBIAN_FRONTEND
     return 0
   fi
@@ -7350,8 +7463,10 @@ _pkg_add() { # _pkg_add 描述 包名…
   elif command -v zypper >/dev/null 2>&1; then
     _timeout_cmd 300 zypper --non-interactive install "$@" >"$_dep_log" 2>&1 || _dep_fail
   else
+    rm -f "$_dep_log" "$_dep_log.rc"
     return 1
   fi
+  rm -f "$_dep_log" "$_dep_log.rc"
 }
 if _have_curl; then
   info "curl 已有，直接跳过安装"
@@ -8471,7 +8586,7 @@ if [ "$PROTO" = "hy2" ] && [ -n "$HY2_DOMAIN" ]; then
   install_watch_bin || true
   # 看证书哪天到期要用 openssl，没有就装上（很小）。装不上的话证书端口只好一直开着。
   command -v openssl >/dev/null 2>&1 || _pkg_add "正在安装 openssl（用来看证书什么时候到期）" openssl
-  : > "$NODE_DIR/fw_acme"
+  { true > "$NODE_DIR/fw_acme"; } 2>/dev/null || die "写不了证书防火墙记录"
   chmod 600 "$NODE_DIR/fw_acme" 2>/dev/null
   if [ -n "$_hy_both" ]; then _acme_fams="4 6"; else _acme_fams="$IPVER"; fi
   _acme_front=1
@@ -8580,7 +8695,7 @@ fi
 if [ "$_svc_listen_ok" != "1" ] && [ "$PROTO" = "hy2" ] && [ ! -f /etc/xray-node/hy_root ] \
   && grep -q '^User=xray-node' /etc/systemd/system/hysteria-node@.service 2>/dev/null; then
   warn "用普通用户身份跑不起来，改用 root 再试一次"
-  : > /etc/xray-node/hy_root
+  { true > /etc/xray-node/hy_root; } 2>/dev/null || true
   _svc_restart "$NODE_ID"
   _svc_recheck
 fi
@@ -8705,7 +8820,7 @@ esac
 # 逐个协议放行，并记到该节点的 fw_info 里给 shanjiedian 用：
 # 只删我们亲手加的规则，用户机器上本来就有的不碰。
 # 新节点编号不会重用，不可能有旧规则残留，无需清理。
-: > "$NODE_DIR/fw_info"
+{ true > "$NODE_DIR/fw_info"; } 2>/dev/null || true
 # 双栈监听的节点（同时收 IPv4 和 IPv6），IPv4 和 IPv6 的防火墙要分别放行。
 # 端口跳跃的跳跃端口不用在本机防火墙放行：nat 转发发生在防火墙检查之前，
 # 防火墙看到的已经是主端口。云服务器的安全组在机器外面，那里还是要放行跳跃端口。
@@ -8783,6 +8898,11 @@ if [ -n "$_nft_chains" ]; then
         printf '  nft insert rule %s %s %s %s dport %s accept\n' "$_nf_fam" "$_nf_tbl" "$_nf_ch" "$_np" "$_fw_port"
       done
     done
+    if [ "$PROTO" = "hy2" ] && [ -n "$_hy_tcp_ports" ]; then
+      for _fw_port in $_hy_tcp_ports; do
+        printf '  nft insert rule %s %s %s tcp dport %s accept\n' "$_nf_fam" "$_nf_tbl" "$_nf_ch" "$_fw_port"
+      done
+    fi
   done
 fi
 if [ "$PROTO" = "hy2" ]; then
@@ -8917,6 +9037,9 @@ if [ "$NODE_KIND" = "timed" ]; then
   EXPIRE_SHOW=$(date -d "@$EXPIRE_AT" '+%Y-%m-%d %H:%M' 2>/dev/null || date -r "$EXPIRE_AT" '+%Y-%m-%d %H:%M' 2>/dev/null || printf '%s' "$EXPIRE_AT")
   printf '%s\n' "$EXPIRE_AT" > "$NODE_DIR/expire" || die "写不了失效时间"
   chmod 600 "$NODE_DIR/expire" 2>/dev/null || true
+  if [ "$CORE" = "hysteria" ] && [ ! -f /etc/xray-node/hy_root ]; then
+    _hy_perms "$NODE_ID" xray-node
+  fi
 fi
 {
   printf "==============================================\n"
@@ -9051,8 +9174,9 @@ fi
         _hy_surge_hop=", port-hopping=\"$(printf '%s' "$HY_MPORT" | tr ',' ';')\", port-hopping-interval=30"
       fi
       printf "Surge 可粘贴这一行（已写好 block-quic=on）:\n"
-      printf "%s = hysteria2, %s, %s, password=%s, sni=%s, %s%s%s%s, block-quic=on\n" \
-        "$NODE_NAME" "$SERVER_IP" "$LINK_PORT" "$HY2_PASS" "$HY2_SNI" "$_hy_surge_cert" "$_hy_surge_obfs" "$_hy_surge_hop" "${HY2_BW_DOWN:+, download-bandwidth=${HY2_BW_DOWN}}"
+      SURGE_LINE=$(printf "%s = hysteria2, %s, %s, password=%s, sni=%s, %s%s%s%s, block-quic=on" \
+        "$NODE_NAME" "$SERVER_IP" "$LINK_PORT" "$HY2_PASS" "$HY2_SNI" "$_hy_surge_cert" "$_hy_surge_obfs" "$_hy_surge_hop" "${HY2_BW_DOWN:+, download-bandwidth=${HY2_BW_DOWN}}")
+      printf "%s\n" "$SURGE_LINE"
       # mihomo（Clash Meta、Clash Verge、FlClash 用的内核）原生支持端口跳跃：ports + hop-interval。
       printf "mihomo / Clash Meta 配置（贴到 proxies: 下面）:\n"
       printf "  - name: \"%s\"\n    type: hysteria2\n    server: \"%s\"\n    port: %s\n" "$NODE_NAME" "$SERVER_IP" "$LINK_PORT"
@@ -9187,7 +9311,7 @@ if [ "$_BBR_ON" = "0" ]; then
     fi
     if [ "$_bbr_set" = "1" ]; then
       [ -d /etc/sysctl.d ] || { mkdir -p /etc/sysctl.d 2>/dev/null && chmod 755 /etc/sysctl.d 2>/dev/null; }
-      printf 'net.core.default_qdisc=fq\nnet.ipv4.tcp_congestion_control=bbr\n' > /etc/sysctl.d/99-xray-node-bbr.conf 2>/dev/null
+      { printf 'net.core.default_qdisc=fq\nnet.ipv4.tcp_congestion_control=bbr\n' > /etc/sysctl.d/99-xray-node-bbr.conf; } 2>/dev/null || true
       chmod 644 /etc/sysctl.d/99-xray-node-bbr.conf 2>/dev/null || true
       if [ -x /etc/init.d/sysctl ] && command -v rc-update >/dev/null 2>&1; then
         rc-update add sysctl boot >/dev/null 2>&1 || true
@@ -9209,7 +9333,11 @@ fi
 # 把节点信息打印出来，复制那一行链接到客户端就能用。
 # 只显示两样：通用链接、Loon 行。完整参数在 node.txt 里，输入 jiedian all 能看到。
 printf "\n${GREEN}${BOLD}==================== 节点 %s 安装完成：%s ====================${NC}\n" "$NODE_ID" "$NODE_NAME"
-printf "\n${CYAN}${BOLD}【1】通用节点链接${NC}（v2rayN、小火箭、Clash Verge、NekoBox 等，复制整行导入）\n\n"
+case "$PROTO" in
+  snell5) printf "\n${CYAN}${BOLD}【1】通用节点链接${NC}（小火箭、Clash Verge、Loon 等，复制整行导入；v2rayN 不支持 Snell）\n\n" ;;
+  snell6) printf "\n${CYAN}${BOLD}【1】通用节点链接${NC}（Clash Verge 1.19.34+、sing-box 等支持 Snell v6 的客户端；v2rayN 不支持）\n\n" ;;
+  *)      printf "\n${CYAN}${BOLD}【1】通用节点链接${NC}（v2rayN、小火箭、Clash Verge、NekoBox 等，复制整行导入）\n\n" ;;
+esac
 printf "${YELLOW}%s${NC}\n" "$LINK"
 printf "\n${CYAN}${BOLD}【2】Loon 节点${NC}（Loon 里添加节点，复制整行粘贴）\n\n"
 if [ -n "$LOON_LINE" ]; then

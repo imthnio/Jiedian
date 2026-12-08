@@ -2,6 +2,7 @@
 
 import base64
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -948,7 +949,7 @@ class FullAuditRound2FixesTest(unittest.TestCase):
                 "端口: 23457\n"
                 "香港Snell6 = snell, 1.2.3.4, 23457, psk=aabbccdd00112233445566778899aabb, version=6, mode=default, reuse=true, block-quic=on\n"
             )
-            patched = jd.replace("/etc/xray-node/nodes", str(root)).replace("/usr/local/bin/xray-node-expire", "/nonexistent")
+            patched = "id() { echo 0; }\n" + jd.replace("/etc/xray-node/nodes", str(root)).replace("/usr/local/bin/xray-node-expire", "/nonexistent")
             res = subprocess.run(["sh", "-c", patched], text=True, capture_output=True)
             self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
             self.assertIn("Loon 不支持 Snell v6", res.stdout)
@@ -1017,7 +1018,7 @@ class FullAuditRound2FixesTest(unittest.TestCase):
         self.assertLess(ac.index('warn "openssl 没装上，申请不了证书"'), ac.index('[ "$HY2_ACME_TYPE" != "tls" ]'))
         # 6) 11b Hysteria2 先回退单栈监听，再考虑永久写 hy_root
         s11b = between("_svc_recheck() {", "\n# 端口跳跃：不靠")
-        self.assertLess(s11b.index('HY_LISTEN="0.0.0.0:$PORT"'), s11b.index(": > /etc/xray-node/hy_root"))
+        self.assertLess(s11b.index('HY_LISTEN="0.0.0.0:$PORT"'), s11b.index("true > /etc/xray-node/hy_root"))
         # 7) 2c 老版迁移识别大写 Hysteria2
         s2c = between("# ---------- 2c. 老版本迁移", "# ---------- 2d. 已有节点时的主菜单")
         self.assertIn("hy2|hysteria2|Hysteria2|tuic|TUIC", s2c)
@@ -1031,3 +1032,68 @@ class FullAuditRound2FixesTest(unittest.TestCase):
         self.assertIn("netfilter-persistent save >/dev/null 2>&1; then\n        info", sfw)
         # 10) _ipv6_apply 包裹整个重定向避免只读 /proc/sys 报错刷屏
         self.assertIn('{ printf \'%s\\n\' "$_iv" > "$_f"; } 2>/dev/null || true', between("_ipv6_apply() {", "\n_ipv6_sysctl_block() {"))
+
+    def test_round3_udp_port_match_only_local_column(self):
+        fn_pi = between("port_in_use() {", "\n# 别的 Hysteria2")
+        fn_wp = between("wait_for_port() {", "\n# 小内存机器")
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_bin = Path(tmp) / "bin"
+            fake_bin.mkdir()
+            # 模拟出站连接远端 443，本地端口是 54321（并非监听 443）
+            (fake_bin / "ss").write_text(
+                "#!/bin/sh\n"
+                "echo 'State  Recv-Q Send-Q Local Address:Port Peer Address:Port'\n"
+                "echo 'ESTAB  0      0      10.0.0.2:54321     1.2.3.4:443'\n"
+            )
+            (fake_bin / "ss").chmod(0o755)
+            r1 = subprocess.run(["sh", "-c", f'PATH="{fake_bin}:$PATH"\n{fn_pi}\nport_in_use 443 udp\n'], text=True, capture_output=True)
+            self.assertNotEqual(r1.returncode, 0, "must not match peer port 443")
+            r2 = subprocess.run(["sh", "-c", f'PATH="{fake_bin}:$PATH"\n{fn_pi}\nport_in_use 54321 udp\n'], text=True, capture_output=True)
+            self.assertEqual(r2.returncode, 0, "must match local port 54321")
+            r3 = subprocess.run(["sh", "-c", f'PATH="{fake_bin}:$PATH"\n{fn_wp}\nwait_for_port 443 udp 1\n'], text=True, capture_output=True)
+            self.assertNotEqual(r3.returncode, 0, "wait_for_port must not match peer port 443")
+
+    def test_round3_apt_do_timeout_returns_fast_and_preserves_log(self):
+        fn = between("_timeout_cmd() {", "\n# _dep_fail")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            calls = root / "calls"
+            log = root / "apt.log"
+            (fake_bin / "timeout").write_text(
+                f'#!/bin/sh\necho "TIMEOUT $*" >> "{calls}"\necho "Err: network timeout" >&2\nexit 124\n'
+            )
+            (fake_bin / "timeout").chmod(0o755)
+            (fake_bin / "dpkg").write_text(
+                f'#!/bin/sh\necho "DPKG $*" >> "{calls}"\nexit 0\n'
+            )
+            (fake_bin / "dpkg").chmod(0o755)
+            script = f'PATH="{fake_bin}:$PATH"\n_dep_log="{log}"\n{fn}\n_apt_do "更新源" 5 -- update -qq\n'
+            res = subprocess.run(["sh", "-c", script], text=True, capture_output=True)
+            self.assertNotEqual(res.returncode, 0)
+            recorded = calls.read_text()
+            self.assertEqual(recorded.count("TIMEOUT"), 1, f"should not loop 10 times on 124: {recorded}")
+            self.assertNotIn("DPKG", recorded)
+            self.assertIn("network timeout", log.read_text())
+
+    def test_round3_security_and_posix_guards(self):
+        source = INSTALLER.read_text()
+        # 1) 不再残留 POSIX 特殊内建 `: >` 重定向
+        self.assertIsNone(re.search(r'(?:^|[;&|]\s*):\s*>\s*\S', source, re.M))
+        # 2) pick_dldir 使用 mktemp -d 创建独占 0700 目录
+        pd = between("pick_dldir() {", "\n# 卸载时只删")
+        self.assertIn("mktemp -d", pd)
+        self.assertIn("chmod 700", pd)
+        # 3) _hy_fix_existing_ipv6 不能被 _hy6 短路绕过 _v6_listen_ok
+        hf = between("_hy_fix_existing_ipv6() {", "\n  for _hd in /etc/xray-node/nodes/*/; do")
+        self.assertIn("_v6_listen_ok || return 0", hf)
+        self.assertNotIn('[ -n "$_hy6" ] || _v6_listen_ok', hf)
+        # 4) gl / jiedian / shanjiedian 非 root 拦截不依赖 [ -f "$0" ]
+        self.assertNotIn('if [ "$(id -u)" -ne 0 ] && [ -f "$0" ]; then', source)
+        # 5) 定时 Hysteria2 写完 expire 后补调 _hy_perms
+        s14 = between("# ---------- 14. 保存 + jiedian 命令", "# ---------- 15. 显示结果")
+        self.assertIn('_hy_perms "$NODE_ID" xray-node', s14)
+        # 6) _fstab_append_swap 新建 fstab 后 chmod 644
+        fs = between("_fstab_append_swap() {", "\n# 64MB / 128MB")
+        self.assertIn('chmod 644 "$_fs_file"', fs)

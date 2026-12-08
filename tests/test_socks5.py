@@ -133,7 +133,7 @@ class Socks5ProtocolTest(unittest.TestCase):
             self.assertIn(expected_surge, nt)
 
             # Verify jiedian extracts both the socks5:// link and the SOCKS5 Loon line
-            jiedian_script = jiedian_body.replace("/etc/xray-node/nodes", str(root / "nodes"))
+            jiedian_script = "id() { echo 0; }\n" + jiedian_body.replace("/etc/xray-node/nodes", str(root / "nodes"))
             jres = run_sh(jiedian_script)
             self.assertEqual(jres.returncode, 0, jres.stderr + jres.stdout)
             self.assertIn(expected_link, jres.stdout)

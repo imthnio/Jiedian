@@ -314,7 +314,7 @@ class LimitMenuTest(unittest.TestCase):
     def menu_script(self, nodes, limit_bin):
         script = heredoc("cat > /usr/local/bin/shanjiedian <<'XZEOF'\n", "\nXZEOF\n")
         script = script.replace("/usr/local/bin/xray-node-limit", str(limit_bin))
-        return script.replace("NODES_DIR=/etc/xray-node/nodes", f"NODES_DIR={nodes}", 1)
+        return "id() { echo 0; }\n" + script.replace("NODES_DIR=/etc/xray-node/nodes", f"NODES_DIR={nodes}", 1)
 
     def run_menu(self, answers, node_ids=("2", "5"), limits=None, fw_ok=True):
         with tempfile.TemporaryDirectory() as temp:

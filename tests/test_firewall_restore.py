@@ -519,7 +519,7 @@ class DeleteNodeSelectionTest(unittest.TestCase):
             '_uninstall_all() {\n  printf "UNINSTALL\\n" >> "$DELETE_LOG"\n  return 0\n',
             1,
         )
-        return script.replace("NODES_DIR=/etc/xray-node/nodes", f"NODES_DIR={nodes}", 1)
+        return "id() { echo 0; }\n" + script.replace("NODES_DIR=/etc/xray-node/nodes", f"NODES_DIR={nodes}", 1)
 
     def run_menu(self, answers, node_ids=("2", "5")):
         with tempfile.TemporaryDirectory() as temp:
@@ -829,6 +829,7 @@ class HysteriaIpv6ListenTest(unittest.TestCase):
             restart_log = root / "restart.log"
             script = function.replace("/etc/xray-node/nodes", str(nodes))
             stubs = (
+                "_v6_listen_ok() { return 0; }\n"
                 "_hy_local_ipv6() { printf '%s' '2001:db8::20'; }\n"
                 "_svc_restart() { printf '%s\\n' \"restart $1\" >> \"$RESTART_LOG\"; }\n"
                 "wait_for_port() { return 0; }\n"
@@ -873,6 +874,7 @@ class HysteriaIpv6ListenTest(unittest.TestCase):
             restart_log = root / "restart.log"
             script = function.replace("/etc/xray-node/nodes", str(node.parent))
             stubs = (
+                "_v6_listen_ok() { return 0; }\n"
                 "_hy_local_ipv6() { printf '%s' '2001:db8::20'; }\n"
                 "_svc_restart() { printf '%s\\n' \"restart $1\" >> \"$RESTART_LOG\"; }\n"
                 "wait_for_port() { return 1; }\n"
@@ -906,6 +908,7 @@ class HysteriaIpv6ListenTest(unittest.TestCase):
             (node / "fw_info").write_text("443 udp 0 0 1 4\n")
             script = function.replace("/etc/xray-node/nodes", str(node.parent))
             stubs = (
+                "_v6_listen_ok() { return 0; }\n"
                 "_hy_local_ipv6() { printf '%s' '2001:db8::20'; }\n"
                 "_svc_restart() { :; }\n"
                 "wait_for_port() { return 0; }\n"
