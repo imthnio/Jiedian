@@ -1079,8 +1079,8 @@ class FullAuditRound2FixesTest(unittest.TestCase):
 
     def test_round3_security_and_posix_guards(self):
         source = INSTALLER.read_text()
-        # 1) 不再残留 POSIX 特殊内建 `: >` 重定向
-        self.assertIsNone(re.search(r'(?:^|[;&|]\s*):\s*>\s*\S', source, re.M))
+        # 1) 不再残留 POSIX 特殊内建 `: >` 重定向（包括 `{ : > ...` 形式）
+        self.assertIsNone(re.search(r'(?:^|[;&|{]\s*):\s*>\s*\S', source, re.M))
         # 2) pick_dldir 使用 mktemp -d 创建独占 0700 目录
         pd = between("pick_dldir() {", "\n# 卸载时只删")
         self.assertIn("mktemp -d", pd)
@@ -1097,3 +1097,13 @@ class FullAuditRound2FixesTest(unittest.TestCase):
         # 6) _fstab_append_swap 新建 fstab 后 chmod 644
         fs = between("_fstab_append_swap() {", "\n# 64MB / 128MB")
         self.assertIn('chmod 644 "$_fs_file"', fs)
+        # 7) _dep_log 按需创建并清理，不在第 2 节顶层无条件 mktemp 泄漏临时文件
+        s2_head = between('# ---------- 2. 装依赖', '\n_cert_pin() {')
+        self.assertIn('_dep_log=""', s2_head)
+        self.assertNotIn('mktemp', s2_head)
+        # 8) 后台回退启动处必须检测 nohup 是否存在，且带 </dev/null
+        exp_sec = between('# ---------- 定时节点的“到点删除”程序 ----------', '# ---------- 设备数量限制 ----------')
+        self.assertIn('if command -v nohup >/dev/null 2>&1; then', exp_sec)
+        self.assertIn('nohup "$_aw_loop" </dev/null', exp_sec)
+        svc_sec = between('# ---------- 服务（让节点在后台一直跑、开机自启） ----------', '# ---------- Hysteria2 的 IPv4 / IPv6 双栈 ----------')
+        self.assertIn('if command -v nohup >/dev/null 2>&1; then', svc_sec)

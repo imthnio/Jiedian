@@ -179,6 +179,93 @@ _dl_snell_inner 6
             self.assertNotEqual(res_a.returncode, 0)
             self.assertIn("不提供 32 位 ARM", res_a.stdout)
 
+    def test_dl_snell_alpine_auto_installs_gcompat_and_fallback(self):
+        funcs = self.snell_dl_funcs()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            alpine_rel = root / "alpine-release"
+            alpine_rel.write_text("3.20.0\n")
+            compat_flag = root / "compat_ok"
+            apk_log = root / "apk_calls"
+            zpath = root / "snell-alpine.zip"
+            with zipfile.ZipFile(zpath, "w") as zf:
+                zf.writestr(
+                    "snell-server",
+                    f"#!/bin/sh\nif [ -f '{compat_flag}' ]; then echo 'snell-server v6.0.0'; exit 0; fi\n"
+                    "echo 'sh: /usr/local/bin/snell-server-v6.new: not found' >&2\nexit 127\n",
+                )
+            good_sha = hashlib.sha256(zpath.read_bytes()).hexdigest()
+            dest = root / "snell-server-v6"
+            marks = root / "marks"
+
+            # 1) Alpine 首次运行报 127 not found -> 自动 apk add gcompat libstdc++ libgcc 后成功
+            script_ok = (
+                funcs
+                + f"""
+MACH=amd64
+FORCE_DL=1
+SNELL6_BIN="{dest}"
+SNELL_ALPINE_RELEASE="{alpine_rel}"
+_ensure_unzip() {{ :; }}
+pick_dldir() {{ mkdir -p "{root}/dl1" && printf '%s' "{root}/dl1"; }}
+_latest_snell_ver() {{ printf '6.0.0'; }}
+_snell_expect_sum() {{ printf '{good_sha}'; }}
+_http_save() {{ cp "{zpath}" "$2"; }}
+_pace_start() {{ :; }}
+_pace_stop() {{ :; }}
+drop_page_cache() {{ :; }}
+_dns64_off() {{ :; }}
+_no_ipv4_route() {{ return 1; }}
+mark_our_bin() {{ echo "$1" >> "{marks}"; }}
+apk() {{
+  echo "$*" >> "{apk_log}"
+  case "$*" in *gcompat*) touch "{compat_flag}"; return 0 ;; esac
+  return 1
+}}
+_dl_snell_inner 6
+"""
+            )
+            res = run_sh(script_ok)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertTrue(dest.exists())
+            self.assertIn("Alpine glibc 兼容层安装成功", res.stdout)
+            self.assertIn("gcompat libstdc++ libgcc", apk_log.read_text())
+
+            # 2) community 源未开导致 gcompat 失败 -> 自动回退 libc6-compat 成功
+            dest.unlink()
+            compat_flag.unlink()
+            apk_log.unlink()
+            script_fb = script_ok.replace(
+                'case "$*" in *gcompat*) touch "' + str(compat_flag) + '"; return 0 ;; esac\n  return 1',
+                'case "$*" in *gcompat*) echo "ERROR: unable to select packages: gcompat" >&2; return 1 ;; *libc6-compat*) touch "'
+                + str(compat_flag)
+                + '"; return 0 ;; esac\n  return 1',
+            )
+            res_fb = run_sh(script_fb)
+            self.assertEqual(res_fb.returncode, 0, res_fb.stdout + res_fb.stderr)
+            self.assertTrue(dest.exists())
+            self.assertIn("libc6-compat libstdc++ libgcc", apk_log.read_text())
+
+            # 3) 两者都失败 -> 展示 apk 真实报错、提示 community 源并清理 .new
+            dest.unlink()
+            compat_flag.unlink()
+            apk_log.unlink()
+            script_fail = script_ok.replace(
+                'case "$*" in *gcompat*) touch "' + str(compat_flag) + '"; return 0 ;; esac\n  return 1',
+                'echo "ERROR: temporary error (try again later)" >&2; return 1',
+            )
+            res_fail = run_sh(script_fail)
+            self.assertNotEqual(res_fail.returncode, 0)
+            self.assertIn("temporary error", res_fail.stdout)
+            self.assertIn("community", res_fail.stdout)
+            self.assertFalse(dest.exists())
+            self.assertFalse((root / "snell-server-v6.new").exists())
+
+    def test_jiedian_snell_client_hint_excludes_v2rayn(self):
+        jd = heredoc("cat > /usr/local/bin/jiedian <<'JDEOF'\n", "\nJDEOF\n")
+        self.assertIn("snell://*version=6*)", jd)
+        self.assertIn("v2rayN 不支持 Snell", jd)
+
     def test_snell_ask_obfs_and_v6_mode(self):
         common = (
             "info() { printf 'INFO %s\\n' \"$1\"; }\n"

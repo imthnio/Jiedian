@@ -33,7 +33,7 @@
 #       注意：SOCKS5 是明文传输（没有加密和伪装），适合做落地机 / 链式代理、Telegram 代理或常规工具，
 #       不建议直接用来跨墙连接。
 # Snell：Surge 团队开发的轻量加密代理协议，主打低延迟和高吞吐（官方程序依赖 glibc，
-#       Debian / Ubuntu / CentOS / Arch 原生支持，Alpine / musl 通常跑不起来）。
+#       Debian / Ubuntu / CentOS / Arch 原生支持，Alpine 会自动尝试安装 gcompat / libc6-compat 兼容层）。
 #       Snell v5 含 QUIC 代理模式，需要同时放行 TCP 和 UDP，且向下兼容 v4 客户端；
 #       Snell v6 走 TCP（UDP 经 TCP 转发），按 PSK 自动派生独立流量特征、无需配置混淆，支持 mode 选项
 #       （default / unshaped / unsafe-raw）。PSK 是客户端和服务器共用的预共享密钥。
@@ -1053,6 +1053,7 @@ _save_fw() { # _save_fw <4|6>：把刚加的 iptables 规则存盘，重启后�
         && _sfw_apt_ok=1
     fi
     unset DEBIAN_FRONTEND
+    if [ -n "${_dep_log:-}" ]; then rm -f "$_dep_log" "$_dep_log.rc"; _dep_log=""; fi
     if [ "$_sfw_apt_ok" = "1" ]; then
       hash -r 2>/dev/null || true
       if command -v netfilter-persistent >/dev/null 2>&1 \
@@ -3477,7 +3478,11 @@ EOF
     esac
   fi
   if [ -x "$_aw_loop" ]; then
-    nohup "$_aw_loop" >/dev/null 2>&1 &
+    if command -v nohup >/dev/null 2>&1; then
+      nohup "$_aw_loop" </dev/null >/dev/null 2>&1 &
+    else
+      "$_aw_loop" </dev/null >/dev/null 2>&1 &
+    fi
     echo $! > "$_aw_pid" 2>/dev/null || true
   fi
   warn "这台机器没有 systemd、OpenRC 或 cron。已在后台看着到期时间。服务器重启后，请再跑一次安装脚本，定时才会继续生效。"
@@ -3804,7 +3809,7 @@ _tick_node() { # _tick_node <节点编号> <上限> <现在>
   awk -v now="$_tnow" '$2 > now' "$_st.ban" > "$_st.ban.tmp"
   cmp -s "$_st.ban" "$_st.ban.tmp" || _changed=1
   mv -f "$_st.ban.tmp" "$_st.ban"
-  [ -s "$_st.ports" ] || { : > "$_st.on"; return 0; }
+  [ -s "$_st.ports" ] || { { true > "$_st.on"; } 2>/dev/null || true; return 0; }
   # 被挤掉的设备，旧连接在连接跟踪表里还会留一会儿，不能再算进来
   _seen "$_st.ports" | awk 'FILENAME == ARGV[1] { b[$1] = 1; next } !($1 in b)' "$_st.ban" - > "$_st.seen"
   # 状态文件每行：设备 第一次看到 最后看到 1=已算一台
@@ -4195,7 +4200,11 @@ for _d in /etc/xray-node/nodes/*/; do
   _exp=$(sed -n 's/^失效时间: //p' "${_d}node.txt" | head -n 1 | tr -d '\r' | sed 's/（.*//')
   printf "\n${G}${B}==================== 节点 %s：%s ====================${N}\n" "$_id" "$_name"
   [ -n "$_exp" ] && printf "定时节点，失效时间：%s\n" "$_exp"
-  printf "\n${C}${B}【1】通用节点链接${N}（v2rayN、小火箭、Clash Verge、NekoBox 等，复制整行导入）\n\n"
+  case "$_link" in
+    snell://*version=6*) printf "\n${C}${B}【1】通用节点链接${N}（Clash Verge 1.19.34+、sing-box 等支持 Snell v6 的客户端；v2rayN 不支持）\n\n" ;;
+    snell://*) printf "\n${C}${B}【1】通用节点链接${N}（小火箭、Clash Verge、Loon 等，复制整行导入；v2rayN 不支持 Snell）\n\n" ;;
+    *) printf "\n${C}${B}【1】通用节点链接${N}（v2rayN、小火箭、Clash Verge、NekoBox 等，复制整行导入）\n\n" ;;
+  esac
   if [ -n "$_link" ]; then
     printf "${Y}%s${N}\n" "$_link"
   else
@@ -4920,7 +4929,11 @@ RCEOF
       fi
       # _si_args 故意不加引号，拆成多个参数
       # shellcheck disable=SC2086
-      nohup $_si_bin $_si_args </dev/null >/var/log/xray-node-${_si_id}.log 2>&1 &
+      if command -v nohup >/dev/null 2>&1; then
+        nohup $_si_bin $_si_args </dev/null >/var/log/xray-node-${_si_id}.log 2>&1 &
+      else
+        $_si_bin $_si_args </dev/null >/var/log/xray-node-${_si_id}.log 2>&1 &
+      fi
     )
     sleep 1
     info "节点 $_si_id 已在后台启动"
@@ -6623,6 +6636,7 @@ _ensure_unzip() {
     export DEBIAN_FRONTEND=noninteractive
     _apt_do "正在安装 unzip" 300 -- install -y -qq unzip || true
     unset DEBIAN_FRONTEND
+    if [ -n "${_dep_log:-}" ]; then rm -f "$_dep_log" "$_dep_log.rc"; _dep_log=""; fi
   elif command -v apk >/dev/null 2>&1; then
     apk add --wait 90 --no-cache unzip >/dev/null 2>&1 || true
   elif command -v dnf >/dev/null 2>&1; then
@@ -6928,6 +6942,52 @@ _snell_prepare() {
   return 0
 }
 
+_snell_try_compat() { # _snell_try_compat <二进制>：Alpine 缺 glibc 或极简系统缺 libstdc++ 时自动补装运行库再复测
+  _stc_bin="$1"
+  if [ -f "${SNELL_ALPINE_RELEASE:-/etc/alpine-release}" ] && command -v apk >/dev/null 2>&1; then
+    _stc_log=$(mktemp "${TMPDIR:-/tmp}/xray-snell-apk.XXXXXX" 2>/dev/null) || _stc_log="/tmp/xray-snell-apk.$$.log"
+    warn "检测到 Alpine（musl）系统，正在自动安装 glibc 兼容层（gcompat / libstdc++ / libgcc）以运行 Snell…"
+    _stc_ok=0
+    if command -v _timeout_cmd >/dev/null 2>&1; then
+      _timeout_cmd 180 apk add --wait 90 --no-cache gcompat libstdc++ libgcc >"$_stc_log" 2>&1 \
+        && _snell_bin_ok "$_stc_bin" && _stc_ok=1
+    else
+      apk add --wait 90 --no-cache gcompat libstdc++ libgcc >"$_stc_log" 2>&1 \
+        && _snell_bin_ok "$_stc_bin" && _stc_ok=1
+    fi
+    if [ "$_stc_ok" != "1" ]; then
+      # 部分精简 Alpine 未启用 community 源，gcompat 不可用；改试 main 源自带的 libc6-compat
+      if command -v _timeout_cmd >/dev/null 2>&1; then
+        _timeout_cmd 180 apk add --wait 90 --no-cache libc6-compat libstdc++ libgcc >>"$_stc_log" 2>&1 \
+          && _snell_bin_ok "$_stc_bin" && _stc_ok=1
+      else
+        apk add --wait 90 --no-cache libc6-compat libstdc++ libgcc >>"$_stc_log" 2>&1 \
+          && _snell_bin_ok "$_stc_bin" && _stc_ok=1
+      fi
+    fi
+    if [ "$_stc_ok" = "1" ]; then
+      rm -f "$_stc_log"
+      info "Alpine glibc 兼容层安装成功，Snell 已可正常运行"
+      return 0
+    fi
+    if [ -s "$_stc_log" ]; then
+      warn "自动安装 Alpine 兼容层未解决，apk 最后输出："
+      tail -n 3 "$_stc_log" 2>/dev/null | sed 's/^/  /'
+    fi
+    rm -f "$_stc_log"
+    return 1
+  fi
+  if printf '%s' "${_SNELL_LAST_ERR:-}" | grep -qi 'libstdc++\.so' && command -v _pkg_add >/dev/null 2>&1; then
+    if command -v apt-get >/dev/null 2>&1; then
+      _pkg_add "正在安装 libstdc++6（Snell 运行库）" libstdc++6 || true
+    elif command -v dnf >/dev/null 2>&1 || command -v yum >/dev/null 2>&1 || command -v zypper >/dev/null 2>&1; then
+      _pkg_add "正在安装 libstdc++（Snell 运行库）" libstdc++ || true
+    fi
+    _snell_bin_ok "$_stc_bin" && return 0
+  fi
+  return 1
+}
+
 _dl_snell_inner() { # _dl_snell_inner <5|6>
   _sn_maj="$1"
   if [ "$_sn_maj" = "6" ]; then
@@ -6982,11 +7042,16 @@ _dl_snell_inner() { # _dl_snell_inner <5|6>
   rm -rf "$DL_DIR"
   drop_page_cache
   if ! _snell_bin_ok "${_sn_bin}.new"; then
-    rm -f "${_sn_bin}.new"
-    if [ -f /etc/alpine-release ] || printf '%s' "${_SNELL_LAST_ERR:-}" | grep -qiE 'not found|GLIBC_|libc\.so|ld-linux'; then
-      die "下载的 Snell v${_sn_maj} 跑不起来（退出码 ${_SNELL_LAST_RC:-未知}）：官方 Snell 程序依赖 glibc，Alpine（musl）或老版 glibc 系统无法直接运行。请换 Debian / Ubuntu / CentOS / Arch，或改选 VLESS / Hysteria2 / AnyTLS / TUIC / SOCKS5 等协议。系统说：$(printf '%s' "${_SNELL_LAST_ERR:-}" | tr '\n' ' ' | cut -c1-300)"
+    if ! _snell_try_compat "${_sn_bin}.new"; then
+      rm -f "${_sn_bin}.new"
+      if [ -f "${SNELL_ALPINE_RELEASE:-/etc/alpine-release}" ] || printf '%s' "${_SNELL_LAST_ERR:-}" | grep -qiE 'not found|GLIBC_|libc\.so|ld-linux'; then
+        if [ -f "${SNELL_ALPINE_RELEASE:-/etc/alpine-release}" ]; then
+          die "下载的 Snell v${_sn_maj} 跑不起来（退出码 ${_SNELL_LAST_RC:-未知}）：官方 Snell 程序依赖 glibc，已自动尝试安装 Alpine 兼容层（gcompat / libc6-compat）仍无法运行。请先确认 /etc/apk/repositories 已启用 community 源后手动执行 apk add gcompat libstdc++ libgcc，或换 Debian / Ubuntu / CentOS / Arch，或改选 VLESS / Hysteria2 / AnyTLS / TUIC / SOCKS5 等协议。系统说：$(printf '%s' "${_SNELL_LAST_ERR:-}" | tr '\n' ' ' | cut -c1-300)"
+        fi
+        die "下载的 Snell v${_sn_maj} 跑不起来（退出码 ${_SNELL_LAST_RC:-未知}）：官方 Snell 程序依赖 glibc，Alpine（musl）或老版 glibc 系统无法直接运行。请换 Debian / Ubuntu / CentOS / Arch，或改选 VLESS / Hysteria2 / AnyTLS / TUIC / SOCKS5 等协议。系统说：$(printf '%s' "${_SNELL_LAST_ERR:-}" | tr '\n' ' ' | cut -c1-300)"
+      fi
+      die "下载的 Snell v${_sn_maj} 内核跑不起来（退出码 ${_SNELL_LAST_RC:-未知}）。内存大约 ${MEM_MB:-未知}MB。系统说：$(printf '%s' "${_SNELL_LAST_ERR:-}" | tr '\n' ' ' | cut -c1-300)"
     fi
-    die "下载的 Snell v${_sn_maj} 内核跑不起来（退出码 ${_SNELL_LAST_RC:-未知}）。内存大约 ${MEM_MB:-未知}MB。系统说：$(printf '%s' "${_SNELL_LAST_ERR:-}" | tr '\n' ' ' | cut -c1-300)"
   fi
   mv -f "${_sn_bin}.new" "$_sn_bin"
   _dns64_off
@@ -7316,7 +7381,7 @@ NODE_DIR=/etc/xray-node/nodes/$NODE_ID
 # ---------- 2. 装依赖（缺啥装啥，都有就直接跳过） ----------
 # 依赖 = 脚本要用到的系统工具，这里主要是下载用的 curl（或 wget）。用系统自带的软件管理器安装。
 step "[准备] 检查系统工具…"
-_dep_log=$(mktemp "${TMPDIR:-/tmp}/xray-dep-apt.XXXXXX" 2>/dev/null) || _dep_log="/tmp/xray-dep-apt.$$.log"
+_dep_log=""
 # _apt_do <描述> <单次超时秒> -- <apt-get 参数…>
 # 刚开机的机器常被系统自动更新占着 dpkg 锁：不等锁就硬装会白白超时失败。
 # 这里检测到锁就等 20 秒重试并报进度，而不是静默卡死。
@@ -7364,6 +7429,9 @@ _timeout_cmd() {
 _apt_do() {
   _ad="$1"; _ato="$2"; shift 2
   [ "$1" = "--" ] && shift
+  if [ -z "${_dep_log:-}" ]; then
+    _dep_log=$(mktemp "${TMPDIR:-/tmp}/xray-dep-apt.XXXXXX" 2>/dev/null) || _dep_log="/tmp/xray-dep-apt.$$.log"
+  fi
   _an=0
   while [ "$_an" -lt 10 ]; do
     printf "%s…\n" "$_ad"
@@ -7434,6 +7502,9 @@ _have_pkgman() {
 _pkg_updated=0
 _pkg_add() { # _pkg_add 描述 包名…
   _pa_desc="$1"; shift
+  if [ -z "${_dep_log:-}" ]; then
+    _dep_log=$(mktemp "${TMPDIR:-/tmp}/xray-dep-apt.XXXXXX" 2>/dev/null) || _dep_log="/tmp/xray-dep-apt.$$.log"
+  fi
   if command -v apt-get >/dev/null 2>&1; then
     export DEBIAN_FRONTEND=noninteractive
     if [ "$_pkg_updated" != 1 ]; then
@@ -7446,6 +7517,7 @@ _pkg_add() { # _pkg_add 描述 包名…
       || _apt_do "${_pa_desc}（改走 IPv4）" 300 -- -o Acquire::ForceIPv4=true install -y "$@" \
       || _dep_fail
     rm -f "$_dep_log" "$_dep_log.rc"
+    _dep_log=""
     unset DEBIAN_FRONTEND
     return 0
   fi
@@ -7464,9 +7536,11 @@ _pkg_add() { # _pkg_add 描述 包名…
     _timeout_cmd 300 zypper --non-interactive install "$@" >"$_dep_log" 2>&1 || _dep_fail
   else
     rm -f "$_dep_log" "$_dep_log.rc"
+    _dep_log=""
     return 1
   fi
   rm -f "$_dep_log" "$_dep_log.rc"
+  _dep_log=""
 }
 if _have_curl; then
   info "curl 已有，直接跳过安装"
@@ -7896,7 +7970,7 @@ case "$PROTO" in
 esac
 if [ "$PROTO" = "snell5" ] || [ "$PROTO" = "snell6" ]; then
   if [ -f /etc/alpine-release ]; then
-    warn "检测到这是 Alpine 系统（musl）：官方 Snell 程序依赖 glibc，大概率跑不起来（Debian / Ubuntu / CentOS / Arch 原生支持）。如果没装过 glibc 兼容环境，下载试运行后会停止，届时可改选 1-7 或 10 中的协议。"
+    warn "检测到这是 Alpine 系统（musl）：官方 Snell 程序依赖 glibc，下载后会自动尝试安装 glibc 兼容层（gcompat / libc6-compat）。如果这台机器仍跑不起来，会自动安全停止，届时可改选 1-7 或 10 中的协议。"
   fi
 fi
 # 创建节点前先问名字
