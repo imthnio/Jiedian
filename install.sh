@@ -2276,6 +2276,7 @@ _acmesh_deploy() { # _acmesh_deploy <节点目录> <域名>
 }
 
 _acmesh_renew() { # _acmesh_renew <节点编号>：需要时续期，再复制到节点目录
+  command -v openssl >/dev/null 2>&1 || return 1
   _ar_d="$NODES_DIR/$1"
   _ar_dom=$(head -1 "$_ar_d/acme_sh" 2>/dev/null | tr -d ' \r\n')
   [ -n "$_ar_dom" ] && [ -x "$ACMESH_HOME/acme.sh" ] || return 1
@@ -3481,7 +3482,7 @@ EOF
     if command -v nohup >/dev/null 2>&1; then
       nohup "$_aw_loop" </dev/null >/dev/null 2>&1 &
     else
-      "$_aw_loop" </dev/null >/dev/null 2>&1 &
+      ( trap '' HUP; exec "$_aw_loop" </dev/null >/dev/null 2>&1 ) &
     fi
     echo $! > "$_aw_pid" 2>/dev/null || true
   fi
@@ -3496,7 +3497,11 @@ EOF
 # 每隔几秒看一次谁连着节点端口，超了就用防火墙把最早那台的 IP 挡在这个节点外面。
 install_limit_bin() { # 写出 /usr/local/bin/xray-node-limit。重复运行只覆盖脚本。
   _lb_dir=${XRAY_BIN_DIR:-/usr/local/bin}
-  mkdir -p "$_lb_dir" 2>/dev/null || return 1
+  if [ ! -d "$_lb_dir" ]; then
+    mkdir -p "$_lb_dir" 2>/dev/null || return 1
+    chmod 755 "$_lb_dir" 2>/dev/null || true
+    [ "$_lb_dir" = "/usr/local/bin" ] && chmod 755 /usr/local 2>/dev/null || true
+  fi
   # 先写到临时文件再换上去：后台正在跑的小程序不会读到写了一半的脚本
   cat > "$_lb_dir/xray-node-limit.tmp" <<'LIMITEOF' || return 1
 #!/bin/sh
@@ -3796,6 +3801,7 @@ _fw_ok() { # 防火墙重启、重载后我们的规则可能没了
 # ---- 看一次 ----
 _lock() { # 后台循环和菜单里的 clear 可能同时改状态，排队来
   command -v flock >/dev/null 2>&1 || return 0
+  { true >> "$STATE_DIR/.lock"; } 2>/dev/null || return 0
   exec 8>"$STATE_DIR/.lock" || return 0
   flock 8 2>/dev/null || true
 }
@@ -3857,7 +3863,7 @@ _tick() {
   _lock
   _now=$(date +%s)
   _changed=0
-  : > "$STATE_DIR/kicks"
+  { true > "$STATE_DIR/kicks"; } 2>/dev/null || return 0
   _active=" "
   for _nd in "$NODES_DIR"/*/; do
     [ -d "$_nd" ] || continue
@@ -3933,7 +3939,11 @@ _loop_alive() {
 
 _ensure() { # 没有服务管理器时：后台循环没在跑就拉起来
   _loop_alive && return 0
-  nohup "$SELF" loop >/dev/null 2>&1 &
+  if command -v nohup >/dev/null 2>&1; then
+    nohup "$SELF" loop </dev/null >/dev/null 2>&1 &
+  else
+    ( trap '' HUP; exec "$SELF" loop </dev/null >/dev/null 2>&1 ) &
+  fi
   echo $! > "$PIDF" 2>/dev/null || true
 }
 
@@ -4092,7 +4102,11 @@ _write_gl_cmd() {
     ""|"$_gl_bin") ;;
     /*) warn "系统里已经有别的 gl 命令（$_gl_other），没有覆盖它。打开菜单请重新粘贴一键安装命令。"; return 0 ;;
   esac
-  mkdir -p "$_gl_dir" 2>/dev/null
+  if [ ! -d "$_gl_dir" ]; then
+    mkdir -p "$_gl_dir" 2>/dev/null
+    chmod 755 "$_gl_dir" 2>/dev/null || true
+    [ "$_gl_dir" = "/usr/local/bin" ] && chmod 755 /usr/local 2>/dev/null || true
+  fi
   cat > "$_gl_bin" <<'GLEOF'
 #!/bin/sh
 # xray-node-gl：输入 gl 打开节点主菜单。由一键安装脚本写入，卸载节点时一起删除。
@@ -4201,7 +4215,7 @@ for _d in /etc/xray-node/nodes/*/; do
   printf "\n${G}${B}==================== 节点 %s：%s ====================${N}\n" "$_id" "$_name"
   [ -n "$_exp" ] && printf "定时节点，失效时间：%s\n" "$_exp"
   case "$_link" in
-    snell://*version=6*) printf "\n${C}${B}【1】通用节点链接${N}（Clash Verge 1.19.34+、sing-box 等支持 Snell v6 的客户端；v2rayN 不支持）\n\n" ;;
+    snell://*version=6*) printf "\n${C}${B}【1】通用节点链接${N}（Clash Verge 1.19.34+、sing-box、Loon 等支持 Snell v6 的客户端；v2rayN 不支持）\n\n" ;;
     snell://*) printf "\n${C}${B}【1】通用节点链接${N}（小火箭、Clash Verge、Loon 等，复制整行导入；v2rayN 不支持 Snell）\n\n" ;;
     *) printf "\n${C}${B}【1】通用节点链接${N}（v2rayN、小火箭、Clash Verge、NekoBox 等，复制整行导入）\n\n" ;;
   esac
@@ -4216,7 +4230,6 @@ for _d in /etc/xray-node/nodes/*/; do
   else
     case "$_link" in
       tuic://*) printf "Loon 不支持 TUIC，请用上面的通用链接。\n" ;;
-      snell://*version=6*) printf "Loon 不支持 Snell v6，请用上面的通用链接或下面的 Surge 节点。\n" ;;
       *) printf "这个节点是旧版脚本装的，没有现成的 Loon 行。请用上面的通用链接，或输入 jiedian all 看参数在 Loon 里手动添加。\n" ;;
     esac
   fi
@@ -4690,7 +4703,7 @@ _ensure_svc_user() {
   [ -x "$_esu_sh" ] || _esu_sh=/bin/false
   useradd --system --no-create-home --home-dir /nonexistent --shell "$_esu_sh" xray-node >/dev/null 2>&1 || return 1
   mkdir -p /etc/xray-node 2>/dev/null
-  : > /etc/xray-node/svc_user_created
+  { true > /etc/xray-node/svc_user_created; } 2>/dev/null || true
   return 0
 }
 
@@ -4932,7 +4945,7 @@ RCEOF
       if command -v nohup >/dev/null 2>&1; then
         nohup $_si_bin $_si_args </dev/null >/var/log/xray-node-${_si_id}.log 2>&1 &
       else
-        $_si_bin $_si_args </dev/null >/var/log/xray-node-${_si_id}.log 2>&1 &
+        ( trap '' HUP; exec $_si_bin $_si_args </dev/null >/var/log/xray-node-${_si_id}.log 2>&1 ) &
       fi
     )
     sleep 1
@@ -5021,14 +5034,25 @@ _hy_hop_busy() { # _hy_hop_busy <起> <止> -> 打印第一个已被占用的 UD
   fi
   if command -v ss >/dev/null 2>&1; then
     ss -uln 2>/dev/null | awk -v a="$1" -v b="$2" '
-      NR > 1 { n = split($4, x, ":"); p = x[n] + 0; if (p >= a && p <= b) { print p; found = 1; exit } }
+      NR == 1 && /Local/ { next }
+      {
+        col = ($1 ~ /^(udp|tcp|raw|u_)/) ? $5 : $4
+        sub(/%.*/, "", col)
+        n = split(col, x, ":"); p = x[n] + 0
+        if (p >= a && p <= b) { print p; found = 1; exit }
+      }
       END { exit !found }
     '
     return $?
   fi
   if command -v netstat >/dev/null 2>&1; then
     netstat -uln 2>/dev/null | awk -v a="$1" -v b="$2" '
-      /^udp/ { n = split($4, x, ":"); p = x[n] + 0; if (p >= a && p <= b) { print p; found = 1; exit } }
+      /^udp/ {
+        col = $4
+        sub(/%.*/, "", col)
+        n = split(col, x, ":"); p = x[n] + 0
+        if (p >= a && p <= b) { print p; found = 1; exit }
+      }
       END { exit !found }
     '
     return $?
@@ -5680,6 +5704,13 @@ _cq_loon_line() { # 打印 Loon 节点行（官方格式：节点名 = 协议,�
       fi
       printf '%s = Snell,%s,%s,"%s",version=5%s,udp=true,block-quic=true\n' \
         "$CQ_NAME" "$CQ_HOST" "$CQ_PORT" "$CQ_PASS" "$_cq_so"
+      ;;
+    snell6)
+      _cq_ok "$CQ_PASS" || return 0
+      _cq_sm="${CQ_SNELL_MODE:-default}"
+      _cq_ok "$_cq_sm" || return 0
+      printf '%s = Snell,%s,%s,"%s",version=6,mode=%s,udp=true,block-quic=true\n' \
+        "$CQ_NAME" "$CQ_HOST" "$CQ_PORT" "$CQ_PASS" "$_cq_sm"
       ;;
     socks5)
       _cq_ok "$CQ_USER" "$CQ_PASS" || return 0
@@ -7271,11 +7302,14 @@ if [ -f /etc/xray-node/node.txt ] && [ ! -d /etc/xray-node/nodes ]; then
       pkill -f "$_m_cfg" >/dev/null 2>&1
       sleep 1
       _svc_install 1
+      _m_new_unit=""
+      if [ "$_m_manager" = systemd ]; then
+        case "$_m_core" in sing-box) _m_new_unit=singbox-node@1 ;; *) _m_new_unit=xray-node@1 ;; esac
+      fi
       _m_new_ok=1
       wait_for_port "$_m_port" "$_m_proto" 15 || _m_new_ok=0
       if [ "$_m_new_ok" = 1 ]; then
         if [ "$_m_manager" = systemd ]; then
-          case "$_m_core" in sing-box) _m_new_unit=singbox-node@1 ;; *) _m_new_unit=xray-node@1 ;; esac
           systemctl is-active --quiet "$_m_new_unit" || _m_new_ok=0
         else
           rc-service xray-node-1 status >/dev/null 2>&1 || _m_new_ok=0
@@ -7565,7 +7599,7 @@ else
     _pkg_add "curl 没装上，改装 wget" wget
     hash -r 2>/dev/null || true
   fi
-  rm -f "$_dep_log"
+  if [ -n "${_dep_log:-}" ]; then rm -f "$_dep_log" "$_dep_log.rc"; _dep_log=""; fi
   if _have_curl; then
     info "curl 已装好，继续"
   elif _have_gnu_wget; then
@@ -7938,7 +7972,7 @@ printf "  5) AnyTLS + REALITY（新协议，表现不错）\n"
 printf "  6) Hysteria2（UDP，速度快，弱网表现好。可以选混淆和端口跳跃）\n"
 printf "  7) TUIC（UDP，低延迟）\n"
 printf "  8) Snell v5（Surge 生态轻量协议，含 QUIC 代理模式，兼容 v4 客户端；需同时放行 TCP 和 UDP）\n"
-printf "  9) Snell v6（Surge 生态最新版，PSK 派生流量特征防识别、无需配置混淆；支持 Surge / mihomo 等 v6 客户端）\n"
+printf "  9) Snell v6（Surge 生态最新版，PSK 派生流量特征防识别、无需配置混淆；支持 Surge / Loon / mihomo 等 v6 客户端）\n"
 printf " 10) SOCKS5（通用代理，带账号密码认证，适合落地/链式代理或 Telegram；明文无加密）\n"
 while true; do
   ask "请选择" "1" _proto
@@ -9292,7 +9326,7 @@ fi
       fi
       ;;
     snell6)
-      printf "支持客户端: Surge、mihomo / Clash Meta / Clash Verge（1.19.34+）、sing-box 等支持 Snell v6 的客户端（v2rayN 和老客户端不支持 v6，老客户端可选 Snell v5）\n"
+      printf "支持客户端: Surge、Loon、mihomo / Clash Meta / Clash Verge（1.19.34+）、sing-box 等支持 Snell v6 的客户端（v2rayN 和老客户端不支持 v6，老客户端可选 Snell v5）\n"
       printf "说明: Snell v6 根据 PSK 自动派生独立流量特征，无需配置混淆；服务端与客户端的 mode 必须一致（当前: %s）；仅需放行端口 %s 的 TCP。\n" "$SNELL_MODE" "$LINK_PORT"
       if [ "$SNELL_MODE" = "unsafe-raw" ]; then
         printf "安全提醒: 当前模式为 unsafe-raw（明文无加密），仅适用于内网或外层已有加密隧道的场景。\n"
@@ -9409,7 +9443,7 @@ fi
 printf "\n${GREEN}${BOLD}==================== 节点 %s 安装完成：%s ====================${NC}\n" "$NODE_ID" "$NODE_NAME"
 case "$PROTO" in
   snell5) printf "\n${CYAN}${BOLD}【1】通用节点链接${NC}（小火箭、Clash Verge、Loon 等，复制整行导入；v2rayN 不支持 Snell）\n\n" ;;
-  snell6) printf "\n${CYAN}${BOLD}【1】通用节点链接${NC}（Clash Verge 1.19.34+、sing-box 等支持 Snell v6 的客户端；v2rayN 不支持）\n\n" ;;
+  snell6) printf "\n${CYAN}${BOLD}【1】通用节点链接${NC}（Clash Verge 1.19.34+、sing-box、Loon 等支持 Snell v6 的客户端；v2rayN 不支持）\n\n" ;;
   *)      printf "\n${CYAN}${BOLD}【1】通用节点链接${NC}（v2rayN、小火箭、Clash Verge、NekoBox 等，复制整行导入）\n\n" ;;
 esac
 printf "${YELLOW}%s${NC}\n" "$LINK"

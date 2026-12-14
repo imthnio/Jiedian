@@ -298,10 +298,6 @@ table inet my_fw {
             self.assertEqual(result.stdout.strip().splitlines(), ["inet my_fw input"])
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class NatPrivateNicTest(GetIpChoiceTest):
     def test_private_only_nic_uses_egress_address(self):
         result = self.run_get("4", '''
@@ -935,7 +931,7 @@ class FullAuditRound2FixesTest(unittest.TestCase):
             self.assertIn('username: "1234567890123456"', nt)
             self.assertIn('password: "00112233445566778899001122334455"', nt)
 
-    def test_jiedian_snell6_explains_loon_unsupported(self):
+    def test_jiedian_snell6_shows_loon_and_surge(self):
         jd = between("cat > /usr/local/bin/jiedian <<'JDEOF'\n", "\nJDEOF").split("\n", 1)[1]
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -948,11 +944,16 @@ class FullAuditRound2FixesTest(unittest.TestCase):
                 "地址: 1.2.3.4\n"
                 "端口: 23457\n"
                 "香港Snell6 = snell, 1.2.3.4, 23457, psk=aabbccdd00112233445566778899aabb, version=6, mode=default, reuse=true, block-quic=on\n"
+                '香港Snell6 = Snell,1.2.3.4,23457,"aabbccdd00112233445566778899aabb",version=6,mode=default,udp=true,block-quic=true\n'
             )
             patched = "id() { echo 0; }\n" + jd.replace("/etc/xray-node/nodes", str(root)).replace("/usr/local/bin/xray-node-expire", "/nonexistent")
             res = subprocess.run(["sh", "-c", patched], text=True, capture_output=True)
             self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
-            self.assertIn("Loon 不支持 Snell v6", res.stdout)
+            self.assertIn(
+                '香港Snell6 = Snell,1.2.3.4,23457,"aabbccdd00112233445566778899aabb",version=6,mode=default,udp=true,block-quic=true',
+                res.stdout,
+            )
+            self.assertNotIn("Loon 不支持 Snell v6", res.stdout)
             self.assertNotIn("旧版脚本装的", res.stdout)
 
     def test_resolv_restore_preserves_backup_when_target_read_only(self):
@@ -1079,8 +1080,8 @@ class FullAuditRound2FixesTest(unittest.TestCase):
 
     def test_round3_security_and_posix_guards(self):
         source = INSTALLER.read_text()
-        # 1) 不再残留 POSIX 特殊内建 `: >` 重定向（包括 `{ : > ...` 形式）
-        self.assertIsNone(re.search(r'(?:^|[;&|{]\s*):\s*>\s*\S', source, re.M))
+        # 1) 不再残留 POSIX 特殊内建 `: >` 重定向（包括缩进及 `{ : > ...` 形式）
+        self.assertIsNone(re.search(r'(?:^|[;&|{])\s*:\s*>\s*\S', source, re.M))
         # 2) pick_dldir 使用 mktemp -d 创建独占 0700 目录
         pd = between("pick_dldir() {", "\n# 卸载时只删")
         self.assertIn("mktemp -d", pd)
@@ -1107,3 +1108,41 @@ class FullAuditRound2FixesTest(unittest.TestCase):
         self.assertIn('nohup "$_aw_loop" </dev/null', exp_sec)
         svc_sec = between('# ---------- 服务（让节点在后台一直跑、开机自启） ----------', '# ---------- Hysteria2 的 IPv4 / IPv6 双栈 ----------')
         self.assertIn('if command -v nohup >/dev/null 2>&1; then', svc_sec)
+        self.assertIn("trap '' HUP; exec $_si_bin $_si_args", svc_sec)
+        # 9) xray-node-limit 的 _lock 在 exec 8> 前先探测写权限，_ensure 兼容无 nohup 且带 </dev/null
+        lim_sec = between('# ---------- 设备数量限制 ----------', '# ---------- gl：输入 gl 直接打开节点主菜单 ----------')
+        self.assertIn('{ true >> "$STATE_DIR/.lock"; } 2>/dev/null || return 0', lim_sec)
+        self.assertIn('if command -v nohup >/dev/null 2>&1; then', lim_sec)
+        self.assertIn('nohup "$SELF" loop </dev/null', lim_sec)
+        self.assertIn('chmod 755 "$_lb_dir"', lim_sec)
+        # 10) _write_gl_cmd 新建 bin 目录时显式 chmod 755
+        gl_sec = between('_write_gl_cmd() {', '# ---------- 写入 jiedian / shanjiedian')
+        self.assertIn('chmod 755 "$_gl_dir"', gl_sec)
+        # 11) _acmesh_renew 在无 openssl 时不强行 --renew --force
+        watch_sec = between('_acmesh_renew() {', '\n_acmesh_forget() {')
+        self.assertIn('command -v openssl >/dev/null 2>&1 || return 1', watch_sec)
+        # 12) 第 2 节装依赖末尾不能对已清空的 _dep_log 执行裸 rm -f "$_dep_log"
+        s2_tail = between('_pkg_add "正在安装 curl"', 'info "系统工具就绪"')
+        self.assertNotIn('\n  rm -f "$_dep_log"\n', s2_tail)
+
+    def test_round4_hy_hop_busy_handles_netid_column_in_ss(self):
+        fn = between("_hy_hop_busy() {", "\n_hy_collect_hop_ports() {")
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_bin = Path(tmp) / "bin"
+            fake_bin.mkdir()
+            (fake_bin / "ss").write_text(
+                "#!/bin/sh\n"
+                "echo 'Netid State  Recv-Q Send-Q Local Address:Port Peer Address:Port'\n"
+                "echo 'udp   UNCONN 0      0      0.0.0.0:20007      0.0.0.0:*'\n"
+            )
+            (fake_bin / "ss").chmod(0o755)
+            r = subprocess.run(
+                ["sh", "-c", f'PATH="{fake_bin}:$PATH"\nport_in_use() {{ return 1; }}\n{fn}\n_hy_hop_busy 20000 20010\n'],
+                text=True, capture_output=True,
+            )
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(r.stdout.strip(), "20007")
+
+
+if __name__ == "__main__":
+    unittest.main()

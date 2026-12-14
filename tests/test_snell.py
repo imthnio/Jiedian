@@ -330,7 +330,10 @@ class SnellClientOutputTest(unittest.TestCase):
             self.cq_helpers() + '\nprintf "L=%s\\nS=%s\\n" "$(_cq_loon_line)" "$(_cq_surge_line)"',
             env=dict(base, CQ_PROTO="snell6", CQ_NAME="香港Snell6", CQ_HOST="1.2.3.4", CQ_SNELL_MODE="unshaped"),
         ).stdout.splitlines()
-        self.assertEqual(out6[0], "L=")
+        self.assertEqual(
+            out6[0],
+            'L=香港Snell6 = Snell,1.2.3.4,23456,"0123456789abcdef0123456789abcdef",version=6,mode=unshaped,udp=true,block-quic=true',
+        )
         self.assertEqual(
             out6[1],
             "S=香港Snell6 = snell, 1.2.3.4, 23456, psk=0123456789abcdef0123456789abcdef, version=6, mode=unshaped, reuse=true, block-quic=on",
@@ -367,10 +370,14 @@ class SnellClientOutputTest(unittest.TestCase):
             )
             res6 = run_sh(
                 self.cq_helpers()
-                + f'\n_cq_from_nodetxt "{nd6}" && printf "%s|%s|%s|%s" "$CQ_PROTO" "$CQ_PASS" "$CQ_SNELL_MODE" "$(_cq_surge_line)"\n'
+                + f'\n_cq_from_nodetxt "{nd6}" && printf "%s|%s|%s|%s|%s" "$CQ_PROTO" "$CQ_PASS" "$CQ_SNELL_MODE" "$(_cq_loon_line)" "$(_cq_surge_line)"\n'
             )
             self.assertEqual(res6.returncode, 0, res6.stderr)
             self.assertIn("snell6|aabbccdd00112233445566778899aabb|unshaped|", res6.stdout)
+            self.assertIn(
+                '香港Snell6 = Snell,1.2.3.4,23457,"aabbccdd00112233445566778899aabb",version=6,mode=unshaped,udp=true,block-quic=true',
+                res6.stdout,
+            )
             self.assertIn("version=6, mode=unshaped, reuse=true, block-quic=on", res6.stdout)
 
     def test_jiedian_shows_link_loon_and_surge_for_snell(self):

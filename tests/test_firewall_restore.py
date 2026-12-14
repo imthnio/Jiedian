@@ -327,7 +327,10 @@ class LegacyMigrationTest(unittest.TestCase):
             self.assertEqual(info.read_text(), "协议: vless\n端口: 12345\nlegacy credentials\n")
             self.assertEqual(config.read_text(), '{"inbounds": []}\n')
             self.assertFalse((old / "nodes").exists())
-            self.assertIn("start xray", service_log.read_text().splitlines())
+            svc_lines = service_log.read_text().splitlines()
+            self.assertIn("stop xray-node@1", svc_lines)
+            self.assertIn("disable xray-node@1", svc_lines)
+            self.assertIn("start xray", svc_lines)
 
     def test_old_service_is_removed_only_after_new_service_listens(self):
         with tempfile.TemporaryDirectory() as temp:
