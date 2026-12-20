@@ -49,6 +49,8 @@ class ValidHostTest(unittest.TestCase):
         return run_sh(script).returncode == 0
 
     def test_accepts_provider_domain(self):
+        self.assertTrue(self.check("a" * 63 + ".example"))
+        self.assertFalse(self.check("x." + "a" * 64 + ".example"))
         self.assertTrue(self.check("meb3.sunver.de"))
         self.assertTrue(self.check("NAT-1.Example.com"))
 

@@ -1,6 +1,8 @@
 """Timed nodes are a separate menu and are deleted completely when due."""
 
+import hashlib
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -419,7 +421,7 @@ class InstallPromptTest(unittest.TestCase):
         lines = block.splitlines()
         self.assertEqual(len(lines), 1, block)
         command = lines[0]
-        self.assertIn("/tmp/xray-install.sh", command)
+        self.assertIn("mktemp -d /tmp/", command)
         # Alpine 的 busybox ash 一行最多收 2046 个字符（实测 Alpine 3.20，中文算 1 个），
         # 超出的部分直接丢掉，命令没收尾，粘贴后卡在 > 提示符，看起来就是“运行到一半卡住”。
         # 以前限制的是 2400 字节，命令长到 2110 个字符时测试照样通过。留足余量。
@@ -552,9 +554,19 @@ class InstallPromptTest(unittest.TestCase):
                 'PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"',
                 f'PATH="{bindir}:{sysbin}"',
             )
-            command = command.replace("/tmp/xray-install.sh", str(out))
+            command = command.replace("/tmp/j.XXXXXX", str(root / "j.XXXXXX"))
+            # 真实入口锁定 install.sh 的摘要。测试载荷也要通过真实的校验程序。
+            command = command.replace(hashlib.sha256(INSTALLER.read_bytes()).hexdigest(),
+                                      hashlib.sha256(payload_path.read_bytes()).hexdigest())
+            if not (sysbin / "sha256sum").exists():
+                checker = shutil.which("sha256sum")
+                if checker:
+                    (sysbin / "sha256sum").symlink_to(checker)
+                else:
+                    (sysbin / "sha256sum").write_text('#!/bin/sh\nexec shasum -a 256 "$@"\n')
+                    (sysbin / "sha256sum").chmod(0o755)
             command = command.replace(
-                "https://raw.githubusercontent.com/imthnio/VPS-dajianjiedian/main/install.sh",
+                "https://raw.githubusercontent.com/imthnio/Jiedian/main/install.sh",
                 "http://example.invalid/install.sh",
             )
             for name, text in tools.items():
@@ -578,6 +590,7 @@ class InstallPromptTest(unittest.TestCase):
                 env=env,
             )
             logged = log.read_text() if log.exists() else ""
+            self.assertFalse(list(root.glob("j.*")), result.stderr)
             return result, logged, out
 
     def test_one_line_keeps_keyboard_input_and_skips_package_install(self):

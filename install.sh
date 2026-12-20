@@ -141,7 +141,6 @@ port_in_use() { # port_in_use <端口> <tcp|udp>
       NR == 1 && /Local/ { next }
       {
         col = ($1 ~ /^(udp|tcp|raw|u_)/) ? $5 : $4
-        sub(/%.*/, "", col)
         if (col ~ (":" p "$")) { found = 1; exit }
       }
       END { exit !found }
@@ -152,7 +151,6 @@ port_in_use() { # port_in_use <端口> <tcp|udp>
     printf '%s\n' "$_pi_list" | awk -v p="$_pi_port" '
       $1 ~ /^(tcp|udp)/ {
         col = $4
-        sub(/%.*/, "", col)
         if (col ~ (":" p "$")) { found = 1; exit }
       }
       END { exit !found }
@@ -567,7 +565,6 @@ GH_MIRRORS="https://v6.gh-proxy.org/ https://gh.llkk.cc/ https://ghproxy.net/"
 # 公共 NAT64/DNS64：nat64.net（Kasper Dupont）和 Trex。只在下载时临时用。
 DNS64_SERVERS="2a00:1098:2b::1 2a01:4f8:c2c:123f::1 2a00:1098:2c::1 2001:67c:2b0::4"
 _DNS64_ON=0
-_GH_VIA=""
 
 # 有没有 IPv4 默认路由。没有 ip 命令时看 /proc/net/route；两样都没有就当作有（不乱换 DNS）。
 _has_ipv4_default() {
@@ -602,7 +599,7 @@ _dns64_on() {
   chmod 644 /etc/resolv.conf 2>/dev/null || true
   _DNS64_ON=1
   trap '_dns64_off; exit 130' INT TERM HUP
-  warn "直连和镜像都不通，临时换成公共 NAT64/DNS64 再试（下载完马上换回原来的 DNS）"
+  warn "官方地址直连不通，临时换成公共 NAT64/DNS64 再试（下载完马上换回原来的 DNS）"
   return 0
 }
 
@@ -665,23 +662,26 @@ _dns_broken() {
 # /etc/resolv.conf 被容器挂载成单个文件时不能删也不能挪，只能把内容写回去。
 _resolv_restore() {
   if [ -L "$1" ]; then
-    rm -f /etc/resolv.conf 2>/dev/null
-    mv -f "$1" /etc/resolv.conf 2>/dev/null
+    mv -f "$1" /etc/resolv.conf 2>/dev/null || return 1
   elif [ -e "$1" ]; then
     if { cat "$1" > /etc/resolv.conf; } 2>/dev/null; then
       chmod 644 /etc/resolv.conf 2>/dev/null || true
       rm -f "$1"
+    else
+      return 1
     fi
+  else
+    return 1
   fi
 }
 
 # 换 DNS 没成功时，把 /etc/resolv.conf 放回这次动手之前的样子。
 _dfb_undo() {
-  if [ -e "$_dfb_cur" ] || [ -L "$_dfb_cur" ]; then
-    _resolv_restore "$_dfb_cur"
-    [ "$_dfb_new" = "1" ] && rm -f "$_dfb_bak"
-  elif [ "$_dfb_new" = "1" ]; then
-    _resolv_restore "$_dfb_bak"
+  if [ "$_dfb_missing" = 1 ]; then
+    rm -f /etc/resolv.conf 2>/dev/null || return 1
+  else
+    _resolv_restore "$_dfb_cur" || { warn "DNS 没能还原，备份保留在 $_dfb_cur"; return 1; }
+    [ "$_dfb_new" = 1 ] && rm -f "$_dfb_bak"
   fi
   return 0
 }
@@ -700,26 +700,40 @@ _dns_fix_broken() {
   # 以前只在“这次新做了备份”时才还原：换过一次 DNS 的机器（备份早就有了）再遇到解析不了，
   # 文件被改掉、链接被删掉，却不还原。
   _dfb_cur=/etc/resolv.conf.xray-node-cur
-  rm -f "$_dfb_cur" 2>/dev/null
-  if [ -e /etc/resolv.conf ] || [ -L /etc/resolv.conf ]; then
-    cp -P /etc/resolv.conf "$_dfb_cur" 2>/dev/null || cp /etc/resolv.conf "$_dfb_cur" 2>/dev/null
-  fi
   _dfb_new=0
-  if [ ! -e "$_dfb_bak" ] && [ ! -L "$_dfb_bak" ]; then
-    if [ -e /etc/resolv.conf ] || [ -L /etc/resolv.conf ]; then
-      cp -P /etc/resolv.conf "$_dfb_bak" 2>/dev/null || cp /etc/resolv.conf "$_dfb_bak" 2>/dev/null
+  _dfb_missing=1
+  if [ -e "$_dfb_cur" ] || [ -L "$_dfb_cur" ]; then
+    warn "上次的 DNS 备份 $_dfb_cur 还在，先保留现场，不再改写 DNS"
+    return 1
+  fi
+  if [ -e /etc/resolv.conf ] || [ -L /etc/resolv.conf ]; then
+    _dfb_missing=0
+    if ! cp -P /etc/resolv.conf "$_dfb_cur" 2>/dev/null; then
+      rm -f "$_dfb_cur"
+      warn "备份 DNS 失败，原配置没动"
+      return 1
+    fi
+    if [ ! -e "$_dfb_bak" ] && [ ! -L "$_dfb_bak" ]; then
+      if ! cp -P "$_dfb_cur" "$_dfb_bak" 2>/dev/null; then
+        rm -f "$_dfb_cur" "$_dfb_bak"
+        warn "保存原始 DNS 失败，原配置没动"
+        return 1
+      fi
       _dfb_new=1
     fi
+    if [ -L /etc/resolv.conf ] && ! rm -f /etc/resolv.conf; then
+      rm -f "$_dfb_cur"
+      warn "无法替换 DNS 链接，原配置没动"
+      return 1
+    fi
   fi
-  # 链接（systemd-resolved 的 stub）先拿掉，写成普通文件，别的程序就不会再改回去
-  [ -L /etc/resolv.conf ] && rm -f /etc/resolv.conf
   if ! { { for _ds in $_dfb_servers; do printf 'nameserver %s\n' "$_ds"; done; } > /etc/resolv.conf; } 2>/dev/null; then
-    _dfb_undo
+    _dfb_undo || return 1
     warn "改不了 /etc/resolv.conf（可能被锁住或只读），请到服务商后台把 DNS 改成 1.1.1.1 / 8.8.8.8 后再运行"
     return 1
   fi
   if _dns_broken; then
-    _dfb_undo
+    _dfb_undo || return 1
     warn "换了公共 DNS 还是解析不了，已换回原来的。请检查服务器能不能上网，或联系服务商"
     return 1
   fi
@@ -728,10 +742,12 @@ _dns_fix_broken() {
   chmod 644 /etc/resolv.conf 2>/dev/null
   # Alpine 等系统的 dhcpcd 续租时会重新生成 resolv.conf，商家 DHCP 不给 DNS 时只剩几行注释，
   # 节点能连上却打不开任何网站。dhcpcd 会把 resolv.conf.head 原样放在最前面，写一份进去就不会被冲掉。
-  if command -v dhcpcd >/dev/null 2>&1 || [ -f /etc/dhcpcd.conf ]; then
+  if { command -v dhcpcd >/dev/null 2>&1 || [ -f /etc/dhcpcd.conf ]; } &&
+    [ ! -e /etc/resolv.conf.head ] && [ ! -L /etc/resolv.conf.head ]; then
     { cat /etc/resolv.conf > /etc/resolv.conf.head; } 2>/dev/null && chmod 644 /etc/resolv.conf.head 2>/dev/null
   fi
-  info "DNS 已换成：${_dfb_servers}（原来的备份在 ${_dfb_bak}）"
+  info "DNS 已换成：${_dfb_servers}"
+  [ "$_dfb_missing" = 1 ] || info "原来的备份在 ${_dfb_bak}"
   return 0
 }
 
@@ -747,35 +763,28 @@ _sha256_of() { # _sha256_of <文件> -> 64 位小写十六进制
   fi
 }
 
-# _gh_get <github 地址> <输出文件> [先不用的镜像]：直连 -> 镜像。成功时 _GH_VIA 记下走的哪条路。
+# _gh_get <github 地址> <输出文件>：先直连，再依次尝试镜像。
 _gh_get() {
-  _gg_url="$1"; _gg_out="$2"; _gg_skip="${3:-}"
+  _gg_url="$1"; _gg_out="$2"
   rm -f "$_gg_out"
-  if _http_save "$_gg_url" "$_gg_out" && [ -s "$_gg_out" ]; then _GH_VIA=direct; return 0; fi
+  if _http_save "$_gg_url" "$_gg_out" && [ -s "$_gg_out" ]; then return 0; fi
   rm -f "$_gg_out"
   for _gg_m in $GH_MIRRORS; do
-    [ "$_gg_m" = "$_gg_skip" ] && continue
     info "换镜像下载：${_gg_m}"
-    if _http_save "${_gg_m}${_gg_url}" "$_gg_out" && [ -s "$_gg_out" ]; then _GH_VIA="$_gg_m"; return 0; fi
+    if _http_save "${_gg_m}${_gg_url}" "$_gg_out" && [ -s "$_gg_out" ]; then return 0; fi
     rm -f "$_gg_out"
   done
-  if [ -n "$_gg_skip" ]; then
-    if _http_save "${_gg_skip}${_gg_url}" "$_gg_out" && [ -s "$_gg_out" ]; then _GH_VIA="$_gg_skip"; return 0; fi
-    rm -f "$_gg_out"
-  fi
   return 1
 }
 
-# _gh_prepare：纯 IPv6 机器先试 GitHub 和镜像通不通，全都不通才临时换 NAT64。
+# _gh_prepare：纯 IPv6 必须能直连官方校验源，仅镜像可用时仍需尝试 NAT64。
 # 必须在主流程里调用（不能放在 $(...) 里）：换 DNS 是改文件，换回也要在同一个进程里做。
 _gh_prepare() {
   [ "$_DNS64_ON" = "1" ] && return 0
   _no_ipv4_route || return 0
   _gp_probe="https://github.com/apernet/hysteria/releases/latest/download/hashes.txt"
   _http_body "$_gp_probe" >/dev/null 2>&1 && return 0
-  for _gp_m in $GH_MIRRORS; do
-    _http_body "${_gp_m}${_gp_probe}" >/dev/null 2>&1 && return 0
-  done
+  _http_body "https://api.github.com/repos/apernet/hysteria/releases/latest" >/dev/null 2>&1 && return 0
   _dns64_on || return 0
   if [ "$_DNS64_ON" = "1" ]; then
     _http_body "$_gp_probe" >/dev/null 2>&1 || warn "换了 NAT64 也连不上 GitHub，还是会继续试"
@@ -783,38 +792,30 @@ _gh_prepare() {
   return 0
 }
 
-# _gh_text <github 地址>：小文件（校验值、API）直接打印出来。
+# 校验值只向官方请求，不能让下载镜像同时决定文件和校验值。
 _gh_text() {
-  _gt_tmp=$(mktemp "${DL_TMP:-/tmp}/xray-node-gh.XXXXXX" 2>/dev/null) \
-    || _gt_tmp="${DL_TMP:-/tmp}/xray-node-gh.$$"
-  if _gh_get "$1" "$_gt_tmp" "${2:-}" >/dev/null 2>&1; then
-    cat "$_gt_tmp"
-    rm -f "$_gt_tmp"
-    return 0
-  fi
-  rm -f "$_gt_tmp"
-  return 1
+  _gt_body=$(_http_body "$1" 2>/dev/null) || return 1
+  printf '%s\n' "$_gt_body"
 }
 
 # _gh_expect_sum <owner/repo> <tag> <文件名>：从官方发布页取这个文件的 SHA256。
-# 下载走了镜像时，校验值优先从别的路取，不全信同一个中转站。
+# 安装包可以走镜像，校验值只取自官方。
 _gh_expect_sum() {
-  _ges_repo="$1"; _ges_tag="$2"; _ges_asset="$3"; _ges_avoid="${_GH_VIA:-}"
-  case "$_ges_avoid" in direct) _ges_avoid="" ;; esac
+  _ges_repo="$1"; _ges_tag="$2"; _ges_asset="$3"
   _ges=""
   case "$_ges_repo" in
     apernet/hysteria)
-      _ges=$(_gh_text "https://github.com/${_ges_repo}/releases/download/${_ges_tag}/hashes.txt" "$_ges_avoid" \
+      _ges=$(_gh_text "https://github.com/${_ges_repo}/releases/download/${_ges_tag}/hashes.txt" \
         | awk -v a="build/${_ges_asset}" '$2 == a || $2 == "./" a || $2 == a ".exe" { print tolower($1); exit }')
       ;;
     XTLS/Xray-core)
-      _ges=$(_gh_text "https://github.com/${_ges_repo}/releases/download/${_ges_tag}/${_ges_asset}.dgst" "$_ges_avoid" \
+      _ges=$(_gh_text "https://github.com/${_ges_repo}/releases/download/${_ges_tag}/${_ges_asset}.dgst" \
         | sed -n 's/^SHA2-256=[[:space:]]*//p' | head -1 | tr -d ' \r\n' | tr 'A-F' 'a-f')
       ;;
   esac
   if [ -z "$_ges" ]; then
     # GitHub 从 2025 年起在 API 里给每个发布文件附上 sha256（digest 字段）。sing-box 只有这一种来源。
-    _ges=$(_gh_text "https://api.github.com/repos/${_ges_repo}/releases/tags/${_ges_tag}" "$_ges_avoid" \
+    _ges=$(_gh_text "https://api.github.com/repos/${_ges_repo}/releases/tags/${_ges_tag}" \
       | tr ',{}' '\n\n\n' | awk -v a="\"${_ges_asset}\"" '
           index($0, "\"name\"") && index($0, a) { hit = 1; next }
           hit && index($0, "\"digest\"") { sub(/.*sha256:/, ""); gsub(/[" \r]/, ""); print tolower($0); exit }
@@ -828,17 +829,19 @@ _gh_expect_sum() {
 }
 
 # _verify_dl <文件> <owner/repo> <tag> <文件名>：校验值对不上就删文件并返回 1。
-# 取不到官方校验值时只提醒（后面还会试运行 version，跑不起来一样不装）。
+# 未验证的文件不得进入解压或试运行阶段。
 _verify_dl() {
   _vd_want=$(_gh_expect_sum "$2" "$3" "$4") || _vd_want=""
   if [ -z "$_vd_want" ]; then
-    warn "没取到官方 SHA256 校验值，改为只检查程序能不能运行（${4}）"
-    return 0
+    rm -f "$1"
+    err "没取到官方 SHA256 校验值，停止安装（${4}）"
+    return 1
   fi
   _vd_have=$(_sha256_of "$1")
   if [ -z "$_vd_have" ]; then
-    warn "这台机器没有 sha256sum，跳过校验（${4}）"
-    return 0
+    rm -f "$1"
+    err "无法计算 SHA256，停止安装（${4}）"
+    return 1
   fi
   if [ "$_vd_have" != "$_vd_want" ]; then
     rm -f "$1"
@@ -898,7 +901,6 @@ wait_for_port() {
         NR == 1 && /Local/ { next }
         {
           col = ($1 ~ /^(udp|tcp|raw|u_)/) ? $5 : $4
-          sub(/%.*/, "", col)
           if (col ~ (":" p "$")) { found = 1; exit }
         }
         END { exit !found }
@@ -908,7 +910,6 @@ wait_for_port() {
       printf '%s\n' "$_wp_out" | awk -v p="$_wp" '
         $1 ~ /^(tcp|udp)/ {
           col = $4
-          sub(/%.*/, "", col)
           if (col ~ (":" p "$")) { found = 1; exit }
         }
         END { exit !found }
@@ -1053,7 +1054,7 @@ _save_fw() { # _save_fw <4|6>：把刚加的 iptables 规则存盘，重启后�
         && _sfw_apt_ok=1
     fi
     unset DEBIAN_FRONTEND
-    if [ -n "${_dep_log:-}" ]; then rm -f "$_dep_log" "$_dep_log.rc"; _dep_log=""; fi
+    if [ -n "${_dep_log:-}" ]; then rm -f "$_dep_log"; _dep_log=""; fi
     if [ "$_sfw_apt_ok" = "1" ]; then
       hash -r 2>/dev/null || true
       if command -v netfilter-persistent >/dev/null 2>&1 \
@@ -1203,6 +1204,13 @@ _valid_host() { # _valid_host <串>：长得像域名（a.b.c，至少一个点�
     *) return 1 ;;
   esac
   [ "${#_vh}" -le 253 ] || return 1
+  _vh_rest=$_vh
+  while [ -n "$_vh_rest" ]; do
+    _vh_label=${_vh_rest%%.*}
+    [ "${#_vh_label}" -le 63 ] || return 1
+    [ "$_vh_rest" != "$_vh_label" ] || break
+    _vh_rest=${_vh_rest#*.}
+  done
   # 最后一段（.com / .de）必须有字母，避免把 1.2.3 这种输错的 IP 当成域名
   case "${_vh##*.}" in *[A-Za-z]*) ;; *) return 1 ;; esac
   return 0
@@ -1464,7 +1472,7 @@ case "$id" in
 esac
 TABLE="xray_node_hop_$id"
 CHAIN="XRAY-NODE-HOP-$id"
-ERRF=$(mktemp "${TMPDIR:-/tmp}/xray-node-hop.XXXXXX" 2>/dev/null) || ERRF="${TMPDIR:-/tmp}/xray-node-hop.$$.err"
+ERRF=$(mktemp "${TMPDIR:-/tmp}/xray-node-hop.XXXXXX" 2>/dev/null) || { echo "无法创建临时文件" >&2; exit 1; }
 trap 'rm -f "$ERRF"' EXIT
 
 _load() {
@@ -1732,7 +1740,7 @@ case "$act" in
   need) ;;
   *) case "$id" in ''|*[!0-9]*) echo "节点编号不对：$id" >&2; exit 2 ;; esac ;;
 esac
-ERRF=$(mktemp "${TMPDIR:-/tmp}/xray-node-route.XXXXXX" 2>/dev/null) || ERRF="${TMPDIR:-/tmp}/xray-node-route.$$.err"
+ERRF=$(mktemp "${TMPDIR:-/tmp}/xray-node-route.XXXXXX" 2>/dev/null) || { echo "无法创建临时文件" >&2; exit 1; }
 trap 'rm -f "$ERRF"' EXIT
 
 _kw() { # _kw <关键字> <一行 ip 输出>：打印关键字后面的那个词，比如 dev 后面的网卡名
@@ -2845,7 +2853,9 @@ _ipv6_rebind_nodes() {
           info "节点 ${_id} 已改为只听 IPv4"
           ;;
         *)
-          if wait_for_port "$_port" tcp 15; then
+          if wait_for_port "$_port" tcp 15 && {
+            ! grep -Eq '^[0-9]+[[:space:]]+udp([[:space:]]|$)' "${_d}fw_info" 2>/dev/null || wait_for_port "$_port" udp 15
+          }; then
             rm -f "${_cfg}.bak-ipv6off"
             info "节点 ${_id} 已改为只听 IPv4，避免关掉 IPv6 后这个节点一起停"
           else
@@ -3207,7 +3217,7 @@ _delete_node() {
   _x_lim="${XRAY_BIN_DIR:-/usr/local/bin}/xray-node-limit"
   rm -f "$NODES_DIR/$_d_id/limit"
   [ -x "$_x_lim" ] && "$_x_lim" clear "$_d_id" >/dev/null 2>&1
-  rm -rf "$NODES_DIR/$_d_id"
+  rm -rf "${NODES_DIR:?}/${_d_id:?}" || { echo "节点 $_d_id 的目录没能删掉，请检查文件权限" >&2; return 1; }
   # 没有节点再需要巡检了，就把巡检一起卸掉
   [ -x "$_x_watch" ] && "$_x_watch" arm >/dev/null 2>&1
   [ -x "$_x_lim" ] && "$_x_lim" arm >/dev/null 2>&1
@@ -4088,7 +4098,7 @@ _write_gl_cmd() {
   _gl_dir=${XRAY_BIN_DIR:-/usr/local/bin}
   _gl_bin="$_gl_dir/gl"
   _gl_cache=${XRAY_GL_CACHE:-/etc/xray-node/install.sh}
-  # 先把正在运行的这份脚本存一份（README 的命令是 sh /tmp/xray-install.sh，$0 就是脚本文件）
+  # 先把正在运行的这份脚本存一份（README 通过 sh 运行临时文件，$0 就是脚本文件）
   if [ -f "$0" ] && [ "$0" != "$_gl_cache" ] && head -n 3 "$0" 2>/dev/null | grep -q 'xray-node 一键安装脚本'; then
     mkdir -p "$(dirname "$_gl_cache")" 2>/dev/null
     cp -f "$0" "$_gl_cache" 2>/dev/null && chmod 700 "$_gl_cache" 2>/dev/null
@@ -4123,10 +4133,12 @@ if [ "$(id -u)" -ne 0 ]; then
   exit 1
 fi
 F=${XRAY_GL_CACHE:-/etc/xray-node/install.sh}
-T="$F.new"
-E="$F.err"
-G=${XRAY_GL_URL:-https://raw.githubusercontent.com/imthnio/VPS-dajianjiedian/main/install.sh}
+umask 077
+G=${XRAY_GL_URL:-https://raw.githubusercontent.com/imthnio/Jiedian/main/install.sh}
 mkdir -p "$(dirname "$F")" 2>/dev/null
+T=$(mktemp "$F.new.XXXXXX") || { [ ! -s "$F" ] || exec sh "$F" "$@"; exit 1; }
+E="$T.err"
+trap 'rm -f "$T" "$E"' EXIT
 echo "正在获取最新的脚本…（连不上会用本机保存的那份）"
 W=wget
 command -v wget >/dev/null 2>&1 || W="busybox wget"
@@ -4134,12 +4146,8 @@ R=
 if ! command -v curl >/dev/null 2>&1; then
   wget -V 2>&1 | grep -q "GNU Wget" && R="-t 1"
 fi
-n=0
-for u in "$G" "https://cdn.jsdelivr.net/gh/imthnio/VPS-dajianjiedian@main/install.sh" "https://v6.gh-proxy.org/$G" "https://gh.llkk.cc/$G" "https://ghproxy.net/$G"; do
-  # 本机已经有一份时只试两个网址，别让人干等
-  [ -s "$F" ] && [ "$n" -ge 2 ] && break
-  n=$((n + 1))
-  rm -f "$T"
+# gl 会自动执行新版本，没有 README 里与本次发布绑定的摘要，只从官方地址更新。
+for u in "$G" "https://github.com/imthnio/Jiedian/raw/refs/heads/main/install.sh"; do
   # 下载命令自己报成功才认。中途断开时文件只有半截，开头照样是 #!，运行它会装到一半报语法错误。
   # 有 curl 时只跑 curl（不退回 wget 覆盖报错）；只有 GNU wget 才传 -t 1（busybox wget 不认 -t）。
   l=
@@ -4149,7 +4157,15 @@ for u in "$G" "https://cdn.jsdelivr.net/gh/imthnio/VPS-dajianjiedian@main/instal
     $W -q -T 10 $R -O "$T" "$u"
   fi 2>"$E" &&
     [ -s "$T" ] && read -r l < "$T"
-  case "$l" in "#!"*) mv -f "$T" "$F"; chmod 700 "$F"; rm -f "$E"; exec sh "$F" "$@" ;; esac
+  case "$l" in
+    "#!"*)
+      if [ "$(tail -n 1 "$T")" = '# xray-node-install-end' ] &&
+        sh -n "$T" 2>"$E" && chmod 700 "$T" && mv -f "$T" "$F"; then
+        rm -f "$E"
+        exec sh "$F" "$@"
+      fi
+      ;;
+  esac
 done
 rm -f "$T"
 if [ -s "$F" ]; then
@@ -4404,7 +4420,7 @@ _del_node() {
   # 被这个节点挤掉的设备也放开
   rm -f "$NODES_DIR/$_d_id/limit"
   [ -x /usr/local/bin/xray-node-limit ] && /usr/local/bin/xray-node-limit clear "$_d_id" >/dev/null 2>&1
-  rm -rf "$NODES_DIR/$_d_id"
+  rm -rf "${NODES_DIR:?}/${_d_id:?}" || { echo "节点 $_d_id 的目录没能删掉，请检查文件权限" >&2; return 1; }
   # 没有节点再需要巡检了，就把巡检一起卸掉（全部卸载时最后统一处理）
   [ "$2" != "skip_confirm" ] && [ -x /usr/local/bin/xray-node-watch ] && /usr/local/bin/xray-node-watch arm >/dev/null 2>&1
   [ "$2" != "skip_confirm" ] && [ -x /usr/local/bin/xray-node-limit ] && /usr/local/bin/xray-node-limit arm >/dev/null 2>&1
@@ -5037,7 +5053,6 @@ _hy_hop_busy() { # _hy_hop_busy <起> <止> -> 打印第一个已被占用的 UD
       NR == 1 && /Local/ { next }
       {
         col = ($1 ~ /^(udp|tcp|raw|u_)/) ? $5 : $4
-        sub(/%.*/, "", col)
         n = split(col, x, ":"); p = x[n] + 0
         if (p >= a && p <= b) { print p; found = 1; exit }
       }
@@ -5049,7 +5064,6 @@ _hy_hop_busy() { # _hy_hop_busy <起> <止> -> 打印第一个已被占用的 UD
     netstat -uln 2>/dev/null | awk -v a="$1" -v b="$2" '
       /^udp/ {
         col = $4
-        sub(/%.*/, "", col)
         n = split(col, x, ":"); p = x[n] + 0
         if (p >= a && p <= b) { print p; found = 1; exit }
       }
@@ -5260,7 +5274,7 @@ _hy_ask_domain() {
       ;;
     *) _hy_dom_bad=1 ;;
   esac
-  if [ "$_hy_dom_bad" = "1" ]; then
+  if [ "$_hy_dom_bad" = "1" ] || ! _valid_host "$_hy_dom"; then
     warn "「${_hy_dom}」不像域名，改用自签证书"
     return 0
   fi
@@ -5963,9 +5977,7 @@ _quic_unblock_all() {
         fi
         rm -f "$_qu_new"
         _svc_restart "$_qu_id"
-        _qu_port=""; _qu_proto="tcp"
-        if _qu_pp=$(_node_port "$_qu_id"); then _qu_port=${_qu_pp%% *}; _qu_proto=${_qu_pp#* }; fi
-        if [ -n "$_qu_port" ] && wait_for_port "$_qu_port" "$_qu_proto" 15; then
+        if _wait_node_ports "$_qu_id"; then
           rm -f "${_qu_cfg}.bak-quic"
           info "节点 ${_qu_id}：已去掉服务器端拦 QUIC（以后在客户端里打开「阻止 QUIC」）"
         else
@@ -6024,10 +6036,8 @@ _route_refresh_all() {
     fi
     if [ -f "$_rr_unit" ] && ! grep -q 'xray-node-route' "$_rr_unit" 2>/dev/null; then
       _svc_restart "$_rr_id"
-      _rr_port=""; _rr_proto="tcp"
-      if _rr_pp=$(_node_port "$_rr_id"); then _rr_port=${_rr_pp%% *}; _rr_proto=${_rr_pp#* }; fi
-      if [ -n "$_rr_port" ] && ! wait_for_port "$_rr_port" "$_rr_proto" 15; then
-        warn "节点 $_rr_id 重启后端口 $_rr_port 没监听，请运行 jiedian 看一下，或者重启服务器再试"
+      if ! _wait_node_ports "$_rr_id"; then
+        warn "节点 $_rr_id 重启后端口没监听或记录缺失，请运行 jiedian 查看"
       fi
     fi
     "$_rr_bin" up "$_rr_id" >/dev/null 2>&1
@@ -6180,8 +6190,9 @@ _fix_existing_json_ipv6() {
     case "$_jport" in ''|*[!0-9]*) continue ;; esac
     _jprotos=$(awk '$1 ~ /^[0-9]+$/ && ($2 == "tcp" || $2 == "udp") { if (!seen[$2]++) print $2 }' "${_jd}fw_info" 2>/dev/null)
     [ -n "$_jprotos" ] || { case "$_jproto" in udp) _jprotos=udp ;; *) _jprotos=tcp ;; esac; }
-    _jp=${_jprotos%%[[:space:]]*}
-    _port_on_v6 "$_jport" "$_jp" && continue
+    _j_all_v6=1
+    for _jp in $_jprotos; do _port_on_v6 "$_jport" "$_jp" || _j_all_v6=0; done
+    [ "$_j_all_v6" = 1 ] && continue
     _jid=$(basename "$_jd")
     cp -a "$_jcfg" "${_jcfg}.bak-ipv6" || { warn "节点 $_jid 无法备份配置，跳过 IPv6"; continue; }
     if ! sed 's/"listen"[[:space:]]*:[[:space:]]*"0\.0\.0\.0"/"listen": "::"/' "${_jcfg}.bak-ipv6" > "$_jcfg"; then
@@ -6229,7 +6240,9 @@ _fix_existing_snell_ipv6() {
     grep -Eq '^[[:space:]]*listen[[:space:]]*=[[:space:]]*0\.0\.0\.0:[0-9]+[[:space:]]*$' "$_scfg" 2>/dev/null || continue
     _sport=$(tr -d '\r' < "$_scfg" 2>/dev/null | sed -n 's/^[[:space:]]*listen[[:space:]]*=[[:space:]]*0\.0\.0\.0:\([0-9][0-9]*\)[[:space:]]*$/\1/p' | head -1)
     case "$_sport" in ''|*[!0-9]*) continue ;; esac
-    _port_on_v6 "$_sport" tcp && continue
+    _sudp=0
+    grep -Eq '^[0-9]+[[:space:]]+udp([[:space:]]|$)' "${_sd}fw_info" && _sudp=1
+    if _port_on_v6 "$_sport" tcp && { [ "$_sudp" = 0 ] || _port_on_v6 "$_sport" udp; }; then continue; fi
     _sid=$(basename "$_sd")
     _score=$(tr -d ' \r\n' 2>/dev/null < "${_sd}core")
     cp -a "$_scfg" "${_scfg}.bak-ipv6" || { warn "节点 $_sid 无法备份配置，跳过 IPv6"; continue; }
@@ -6256,7 +6269,8 @@ _fix_existing_snell_ipv6() {
     fi
     chmod 600 "$_scfg" 2>/dev/null || true
     _svc_restart "$_sid"
-    if wait_for_port "$_sport" tcp 15 && _port_on_v6 "$_sport" tcp; then
+    if wait_for_port "$_sport" tcp 15 && _port_on_v6 "$_sport" tcp &&
+      { [ "$_sudp" = 0 ] || { wait_for_port "$_sport" udp 15 && _port_on_v6 "$_sport" udp; }; }; then
       rm -f "${_scfg}.bak-ipv6"
       if command -v ip6tables >/dev/null 2>&1; then
         _sf_pairs=$(awk '$1 ~ /^[0-9]+$/ && ($2 == "tcp" || $2 == "udp") { k = $1 ":" $2; if (!seen[k]++) print k }' "${_sd}fw_info" 2>/dev/null)
@@ -6282,10 +6296,29 @@ _fix_existing_snell_ipv6() {
 
 # ---------- 更新内核时用的小工具：读端口、比版本号 ----------
 _node_port() { # _node_port <节点id> -> "端口 协议"（从该节点的 fw_info 第一行读）
-  read -r _np_port _np_proto _np_rest 2>/dev/null < /etc/xray-node/nodes/"$1"/fw_info
+  _np_port=""; _np_proto=""
+  read -r _np_port _np_proto _np_rest 2>/dev/null < "${XRAY_NODES_DIR:-/etc/xray-node/nodes}/$1/fw_info" || [ -n "$_np_port" ] || return 1
   [ -n "$_np_port" ] || return 1
   [ -n "$_np_proto" ] || _np_proto="tcp"
   printf "%s %s" "$_np_port" "$_np_proto"
+}
+
+# fw_info 的双栈记录会重复，按实际端口和协议各检查一次。跳跃端口不在这里。
+_wait_node_ports() {
+  _wn_file="${XRAY_NODES_DIR:-/etc/xray-node/nodes}/$1/fw_info"
+  _wn_pairs=$(awk '$1 ~ /^[0-9]+$/ && ($2 == "tcp" || $2 == "udp") {
+    k = $1 ":" $2; if (!seen[k]++) print k
+  }' "$_wn_file" 2>/dev/null)
+  if [ -z "$_wn_pairs" ]; then
+    _wn_first=$(_node_port "$1") || return 1
+    _wn_pairs="${_wn_first%% *}:${_wn_first#* }"
+  fi
+  for _wn_pair in $_wn_pairs; do
+    _wn_port=${_wn_pair%:*}; _wn_proto=${_wn_pair#*:}
+    case "$_wn_port" in ''|*[!0-9]*) return 1 ;; esac
+    case "$_wn_proto" in tcp|udp) ;; *) return 1 ;; esac
+    wait_for_port "$_wn_port" "$_wn_proto" 15 || return 1
+  done
 }
 
 _ver_num() { # _ver_num <字符串> -> 提取其中的第一个版本号，如 "Xray 26.3.27 (…)" -> "26.3.27"
@@ -6333,20 +6366,6 @@ _latest_tag() { # _latest_tag <owner/repo> -> 打印最新 release 版本号（�
   # 不能把整行垃圾当版本号吐出去，否则版本比较永远对不上、每次更新都重复下载
   case "$_lt_tag" in ''|*[!0-9a-zA-Z.-]*) return 1 ;; esac
   printf "%s" "$_lt_tag"
-}
-
-# _cached_ver_ok <二进制路径> <owner/repo> [已知最新版本]：
-# 缓存安装包里的内核已是最新版返回 0；连不上 API 拿不到"最新"时返回 0
-# （不断网折腾，照旧用缓存）；包里版本读不出来返回 1（重新下载）
-_cached_ver_ok() {
-  _cvo_ver=$(_ver_num "$("$1" version 2>/dev/null | head -1)")
-  [ -n "$_cvo_ver" ] || return 1
-  if [ -n "$3" ]; then
-    _cvo_latest="$3"
-  else
-    _cvo_latest=$(_latest_tag "$2") || return 0
-  fi
-  [ "$_cvo_ver" = "$_cvo_latest" ]
 }
 
 # ---------- 小内存机器（64MB / 128MB）的特殊处理 ----------
@@ -6400,11 +6419,8 @@ drop_page_cache() {
   fi
 }
 
-# 上次安装失败会把几十 MB 的安装包留在临时目录。1GB 硬盘上这些残留会让下一次装直接写满。
+# 下载目录仅由创建它的流程清理。按通配符删除可能误删其它安装任务或用户文件。
 recover_disk_space() {
-  rm -rf /var/tmp/xray-node-dl /var/tmp/xray-node-dl.* "$HOME/xray-node-dl" "$HOME"/xray-node-dl.* /tmp/xray-node-dl /tmp/xray-node-dl.* 2>/dev/null
-  rm -f /usr/local/bin/sing-box.new /usr/local/bin/xray.new /usr/local/bin/hysteria.new \
-    /usr/local/bin/snell-server-v5.new /usr/local/bin/snell-server-v6.new 2>/dev/null
   _rdf=$(_disk_free_mb /)
   if [ "$LOW_MEM" = "1" ] || { [ -n "$_rdf" ] && [ "$_rdf" -lt 200 ]; }; then
     rm -f /var/cache/apt/archives/*.deb 2>/dev/null
@@ -6595,7 +6611,7 @@ _dl_hysteria_inner() { # 下载官方 Hysteria2。它是静态的小程序，64M
       return 0
     fi
   fi
-  _hy_latest=$(_latest_hysteria_ver) || _hy_latest=""
+  _hy_latest=$(_latest_hysteria_ver) || die "取不到 Hysteria2 版本号，无法核对校验值，已停止安装"
   recover_disk_space
   _hy_free=$(_disk_free_mb /usr/local)
   if [ -z "$_hy_free" ]; then _hy_free=$(_disk_free_mb /); fi
@@ -6604,13 +6620,8 @@ _dl_hysteria_inner() { # 下载官方 Hysteria2。它是静态的小程序，64M
   fi
   rm -f "${HY_BIN}.new"
   _dl_ok=0
-  _GH_VIA=direct
   info "尝试下载：${_hy_asset}"
-  if [ -n "$_hy_latest" ]; then
-    _url="https://github.com/apernet/hysteria/releases/download/app/v${_hy_latest}/${_hy_asset}"
-  else
-    _url="https://github.com/apernet/hysteria/releases/latest/download/${_hy_asset}"
-  fi
+  _url="https://github.com/apernet/hysteria/releases/download/app/v${_hy_latest}/${_hy_asset}"
   if gh_api_dl "apernet/hysteria" "$_hy_asset" "${HY_BIN}.new"; then
     _dl_ok=1
   else
@@ -6626,12 +6637,8 @@ _dl_hysteria_inner() { # 下载官方 Hysteria2。它是静态的小程序，64M
     die "Hysteria2 下载失败：到 GitHub 的网络不稳定，稍等几分钟后重跑脚本试试$(_gh_hint)"
   fi
   # 官方 hashes.txt 里有每个文件的 SHA256。对不上就不装。
-  if [ -n "$_hy_latest" ]; then
-    _verify_dl "${HY_BIN}.new" "apernet/hysteria" "app/v${_hy_latest}" "$_hy_asset" \
-      || die "Hysteria2 安装包校验没通过，已停止。请稍后重跑脚本"
-  else
-    warn "不知道最新版本号，取不到官方校验值，改为只检查程序能不能运行"
-  fi
+  _verify_dl "${HY_BIN}.new" "apernet/hysteria" "app/v${_hy_latest}" "$_hy_asset" \
+    || die "Hysteria2 安装包校验没通过，已停止。请稍后重跑脚本"
   # 小于 1MB 的多半是错误页，不是内核
   _hy_sz=$(wc -c 2>/dev/null < "${HY_BIN}.new" | tr -d ' ')
   if [ -z "$_hy_sz" ] || [ "$_hy_sz" -lt 1000000 ]; then
@@ -6667,7 +6674,7 @@ _ensure_unzip() {
     export DEBIAN_FRONTEND=noninteractive
     _apt_do "正在安装 unzip" 300 -- install -y -qq unzip || true
     unset DEBIAN_FRONTEND
-    if [ -n "${_dep_log:-}" ]; then rm -f "$_dep_log" "$_dep_log.rc"; _dep_log=""; fi
+    if [ -n "${_dep_log:-}" ]; then rm -f "$_dep_log"; _dep_log=""; fi
   elif command -v apk >/dev/null 2>&1; then
     apk add --wait 90 --no-cache unzip >/dev/null 2>&1 || true
   elif command -v dnf >/dev/null 2>&1; then
@@ -6696,49 +6703,19 @@ _dl_xray_inner() { # 下载并安装 Xray 内核；FORCE_DL=1 时即使已存在
     # 机器上已有能用的 Xray 时不需要 unzip，只有真要下载解压才装它
     _ensure_unzip
     DL_DIR=$(pick_dldir) || die "找不到可写的下载目录"
-    # 磁盘上已有完整可用的包就直接用（上次下载完但被中断的情况，不用重新下载）；
-    # 更新模式（FORCE_DL=1）不走这里，必须拉最新版。
-    # 但缓存的包可能是几个月前的旧版本：验一下版本，旧了就重新下，别装个过期内核
     _xasset="Xray-linux-${XARCH}.zip"
-    _xver=$(_latest_tag "XTLS/Xray-core") || _xver=""
-    _reuse=0
-    if [ "$FORCE_DL" != "1" ] && [ -n "$_xver" ] && [ -s "$DL_DIR/xray.zip" ] \
-       && unzip -t -q "$DL_DIR/xray.zip" >/dev/null 2>&1 \
-       && _verify_dl "$DL_DIR/xray.zip" "XTLS/Xray-core" "v${_xver}" "$_xasset" >/dev/null 2>&1; then
-      _reuse=1
-      info "安装包已在本地且通过官方校验，直接使用（跳过下载）"
+    _xver=$(_latest_tag "XTLS/Xray-core") \
+      || { rm -rf "$DL_DIR"; die "取不到 Xray 版本号，无法核对校验值，已停止安装"; }
+    info "尝试下载：GitHub API"
+    if ! gh_api_dl "XTLS/Xray-core" "$_xasset" "$DL_DIR/xray.zip"; then
+      warn "API 路线失败，换 github.com 直链和镜像试试…"
+      _url="https://github.com/XTLS/Xray-core/releases/download/v${_xver}/${_xasset}"
+      info "尝试下载：$_url"
+      _gh_get "$_url" "$DL_DIR/xray.zip" \
+        || { rm -rf "$DL_DIR"; die "Xray 下载失败：到 GitHub 的网络不稳定，稍等几分钟后重跑脚本试试$(_gh_hint)"; }
     fi
-    if [ "$_reuse" = "0" ]; then
-      rm -f "$DL_DIR/xray.zip"
-      _dl_ok=0
-      _GH_VIA=direct
-      # 路线 A：GitHub API（api.github.com 稳，302 跳到 release-assets 下得快）
-      info "尝试下载：GitHub API"
-      if gh_api_dl "XTLS/Xray-core" "$_xasset" "$DL_DIR/xray.zip"; then
-        _dl_ok=1
-      else
-        warn "API 路线失败，换 github.com 直链和镜像试试…"
-        rm -f "$DL_DIR/xray.zip"
-        # 路线 B：github.com 直链（版本直链优先，/latest/download 兜底），不通再走镜像和 NAT64
-        if [ -n "$_xver" ]; then
-          _url="https://github.com/XTLS/Xray-core/releases/download/v${_xver}/${_xasset}"
-        else
-          _url="https://github.com/XTLS/Xray-core/releases/latest/download/${_xasset}"
-        fi
-        info "尝试下载：$_url"
-        if _gh_get "$_url" "$DL_DIR/xray.zip"; then
-          _dl_ok=1
-        fi
-      fi
-      [ "$_dl_ok" -eq 1 ] || { rm -rf "$DL_DIR"; die "Xray 下载失败：到 GitHub 的网络不稳定，稍等几分钟后重跑脚本试试$(_gh_hint)"; }
-      # 官方每个包都有 .dgst 校验文件，SHA256 对不上就不装
-      if [ -n "$_xver" ]; then
-        _verify_dl "$DL_DIR/xray.zip" "XTLS/Xray-core" "v${_xver}" "$_xasset" \
-          || { rm -rf "$DL_DIR"; die "Xray 安装包校验没通过，已停止。请稍后重跑脚本"; }
-      else
-        warn "不知道 Xray 最新版本号，取不到官方校验值，改为只检查程序能不能运行"
-      fi
-    fi
+    _verify_dl "$DL_DIR/xray.zip" "XTLS/Xray-core" "v${_xver}" "$_xasset" \
+      || { rm -rf "$DL_DIR"; die "Xray 安装包校验没通过，已停止。请稍后重跑脚本"; }
     # 完整性校验：包坏了直接报错，不往下装半截文件
     unzip -t -q "$DL_DIR/xray.zip" >/dev/null 2>&1 || { rm -rf "$DL_DIR"; die "下载的安装包已损坏，请重跑脚本重新下载"; }
     # 先装到临时名、验明能跑再原子替换：更新模式下旧内核一直可用，直到新内核确认没问题
@@ -6792,45 +6769,29 @@ _dl_singbox_inner() { # 下载并安装 sing-box 内核；FORCE_DL=1 时即使�
     else
       _sb_cands="sing-box-${_ver}-linux-${MACH}.tar.gz sing-box-${_ver}-linux-${MACH}-glibc.tar.gz"
     fi
-    # 磁盘上已有完整可用的包时，必须先通过官方 SHA256 校验才复用（绝不在校验前解压运行）；
-    # 更新模式（FORCE_DL=1）不走这里，必须拉最新版。
-    _reuse=0
-    if [ "$FORCE_DL" != "1" ] && [ -s "$DL_DIR/sb.tar.gz" ] && tar tzf "$DL_DIR/sb.tar.gz" >/dev/null 2>&1; then
-      for _cand in $_sb_cands; do
-        if _verify_dl "$DL_DIR/sb.tar.gz" "SagerNet/sing-box" "v${_ver}" "$_cand" >/dev/null 2>&1; then
-          _reuse=1
-          info "安装包已在本地且通过官方校验，直接使用（跳过下载）"
-          break
-        fi
-      done
-    fi
-    if [ "$_reuse" = "0" ]; then
+    _dl_ok=0
+    for _cand in $_sb_cands; do
+      info "尝试下载：${_cand}"
+      # 路线 A：GitHub API（api.github.com 稳，302 跳到 release-assets 下得快）
+      if gh_api_dl "SagerNet/sing-box" "$_cand" "$DL_DIR/sb.tar.gz"; then
+        _dl_ok=1
+        break
+      fi
+      warn "API 路线失败，换 github.com 直链和镜像试试…"
       rm -f "$DL_DIR/sb.tar.gz"
-      _dl_ok=0
-      _GH_VIA=direct
-      for _cand in $_sb_cands; do
-        info "尝试下载：${_cand}"
-        # 路线 A：GitHub API（api.github.com 稳，302 跳到 release-assets 下得快）
-        if gh_api_dl "SagerNet/sing-box" "$_cand" "$DL_DIR/sb.tar.gz"; then
-          _dl_ok=1
-          break
-        fi
-        warn "API 路线失败，换 github.com 直链和镜像试试…"
-        rm -f "$DL_DIR/sb.tar.gz"
-        # 路线 B：github.com 版本直链，不通再走镜像和 NAT64
-        _url="https://github.com/SagerNet/sing-box/releases/download/v${_ver}/${_cand}"
-        if _gh_get "$_url" "$DL_DIR/sb.tar.gz"; then
-          _dl_ok=1
-          break
-        fi
-        warn "这个包名下载失败，换下一个包名试试…"
-        rm -f "$DL_DIR/sb.tar.gz"
-      done
-      [ "$_dl_ok" -eq 1 ] || { rm -rf "$DL_DIR"; die "sing-box 下载失败：到 GitHub 的网络不稳定，稍等几分钟后重跑脚本试试$(_gh_hint)"; }
-      # sing-box 没有单独的校验文件，用 GitHub API 给的 sha256（digest）对一遍
-      _verify_dl "$DL_DIR/sb.tar.gz" "SagerNet/sing-box" "v${_ver}" "$_cand" \
-        || { rm -rf "$DL_DIR"; die "sing-box 安装包校验没通过，已停止。请稍后重跑脚本"; }
-    fi
+      # 路线 B：github.com 版本直链，不通再走镜像和 NAT64
+      _url="https://github.com/SagerNet/sing-box/releases/download/v${_ver}/${_cand}"
+      if _gh_get "$_url" "$DL_DIR/sb.tar.gz"; then
+        _dl_ok=1
+        break
+      fi
+      warn "这个包名下载失败，换下一个包名试试…"
+      rm -f "$DL_DIR/sb.tar.gz"
+    done
+    [ "$_dl_ok" -eq 1 ] || { rm -rf "$DL_DIR"; die "sing-box 下载失败：到 GitHub 的网络不稳定，稍等几分钟后重跑脚本试试$(_gh_hint)"; }
+    # sing-box 没有单独的校验文件，用 GitHub API 给的 sha256（digest）对一遍
+    _verify_dl "$DL_DIR/sb.tar.gz" "SagerNet/sing-box" "v${_ver}" "$_cand" \
+      || { rm -rf "$DL_DIR"; die "sing-box 安装包校验没通过，已停止。请稍后重跑脚本"; }
     # 完整性校验：包坏了直接报错，不往下装半截文件
     tar tzf "$DL_DIR/sb.tar.gz" >/dev/null 2>&1 || { rm -rf "$DL_DIR"; die "下载的安装包已损坏，请重跑脚本重新下载"; }
     # 包内顶层目录名跟包名走（不同候选包名目录名不同），动态探测，不写死
@@ -6976,7 +6937,7 @@ _snell_prepare() {
 _snell_try_compat() { # _snell_try_compat <二进制>：Alpine 缺 glibc 或极简系统缺 libstdc++ 时自动补装运行库再复测
   _stc_bin="$1"
   if [ -f "${SNELL_ALPINE_RELEASE:-/etc/alpine-release}" ] && command -v apk >/dev/null 2>&1; then
-    _stc_log=$(mktemp "${TMPDIR:-/tmp}/xray-snell-apk.XXXXXX" 2>/dev/null) || _stc_log="/tmp/xray-snell-apk.$$.log"
+    _stc_log=$(mktemp "${TMPDIR:-/tmp}/xray-snell-apk.XXXXXX" 2>/dev/null) || { warn "无法创建兼容层安装日志"; return 1; }
     warn "检测到 Alpine（musl）系统，正在自动安装 glibc 兼容层（gcompat / libstdc++ / libgcc）以运行 Snell…"
     _stc_ok=0
     if command -v _timeout_cmd >/dev/null 2>&1; then
@@ -6986,7 +6947,7 @@ _snell_try_compat() { # _snell_try_compat <二进制>：Alpine 缺 glibc 或极�
       apk add --wait 90 --no-cache gcompat libstdc++ libgcc >"$_stc_log" 2>&1 \
         && _snell_bin_ok "$_stc_bin" && _stc_ok=1
     fi
-    if [ "$_stc_ok" != "1" ]; then
+    if [ "$_stc_ok" != "1" ] && ! printf '%s' "${_SNELL_LAST_ERR:-}" | grep -q 'Not a valid dynamic program'; then
       # 部分精简 Alpine 未启用 community 源，gcompat 不可用；改试 main 源自带的 libc6-compat
       if command -v _timeout_cmd >/dev/null 2>&1; then
         _timeout_cmd 180 apk add --wait 90 --no-cache libc6-compat libstdc++ libgcc >>"$_stc_log" 2>&1 \
@@ -7054,11 +7015,14 @@ _dl_snell_inner() { # _dl_snell_inner <5|6>
   fi
   if _sn_want=$(_snell_expect_sum "$_sn_ver" "$_sn_arch"); then
     _sn_got_sum=$(_sha256_of "$_sn_zip")
-    if [ -n "$_sn_got_sum" ] && [ "$_sn_got_sum" != "$_sn_want" ]; then
+    if [ -z "$_sn_got_sum" ] || [ "$_sn_got_sum" != "$_sn_want" ]; then
       rm -rf "$DL_DIR"
       die "下载的 snell-server-v${_sn_ver}-linux-${_sn_arch}.zip SHA256 校验没通过，已删除，不安装。"
     fi
-    [ -n "$_sn_got_sum" ] && info "SHA256 校验通过：snell-server-v${_sn_ver}-linux-${_sn_arch}.zip"
+    info "SHA256 校验通过：snell-server-v${_sn_ver}-linux-${_sn_arch}.zip"
+  else
+    rm -rf "$DL_DIR"
+    die "还没有 Snell v${_sn_ver} 的可信校验值，已停止安装，请更新脚本后再试"
   fi
   unzip -t -q "$_sn_zip" >/dev/null 2>&1 || { rm -rf "$DL_DIR"; die "下载的 Snell 安装包已损坏，请重跑脚本重新下载"; }
   rm -rf "$DL_DIR/snell-dl" && mkdir -p "$DL_DIR/snell-dl"
@@ -7077,6 +7041,9 @@ _dl_snell_inner() { # _dl_snell_inner <5|6>
       rm -f "${_sn_bin}.new"
       if [ -f "${SNELL_ALPINE_RELEASE:-/etc/alpine-release}" ] || printf '%s' "${_SNELL_LAST_ERR:-}" | grep -qiE 'not found|GLIBC_|libc\.so|ld-linux'; then
         if [ -f "${SNELL_ALPINE_RELEASE:-/etc/alpine-release}" ]; then
+          if printf '%s' "${_SNELL_LAST_ERR:-}" | grep -q 'Not a valid dynamic program'; then
+            die "Alpine 的兼容层无法加载这个 Snell v${_sn_maj} 程序。请在 Debian 或 Ubuntu 上使用该版本，或在本机选择其他协议。旧内核没有替换。"
+          fi
           die "下载的 Snell v${_sn_maj} 跑不起来（退出码 ${_SNELL_LAST_RC:-未知}）：官方 Snell 程序依赖 glibc，已自动尝试安装 Alpine 兼容层（gcompat / libc6-compat）仍无法运行。请先确认 /etc/apk/repositories 已启用 community 源后手动执行 apk add gcompat libstdc++ libgcc，或换 Debian / Ubuntu / CentOS / Arch，或改选 VLESS / Hysteria2 / AnyTLS / TUIC / SOCKS5 等协议。系统说：$(printf '%s' "${_SNELL_LAST_ERR:-}" | tr '\n' ' ' | cut -c1-300)"
         fi
         die "下载的 Snell v${_sn_maj} 跑不起来（退出码 ${_SNELL_LAST_RC:-未知}）：官方 Snell 程序依赖 glibc，Alpine（musl）或老版 glibc 系统无法直接运行。请换 Debian / Ubuntu / CentOS / Arch，或改选 VLESS / Hysteria2 / AnyTLS / TUIC / SOCKS5 等协议。系统说：$(printf '%s' "${_SNELL_LAST_ERR:-}" | tr '\n' ' ' | cut -c1-300)"
@@ -7307,7 +7274,11 @@ if [ -f /etc/xray-node/node.txt ] && [ ! -d /etc/xray-node/nodes ]; then
         case "$_m_core" in sing-box) _m_new_unit=singbox-node@1 ;; *) _m_new_unit=xray-node@1 ;; esac
       fi
       _m_new_ok=1
-      wait_for_port "$_m_port" "$_m_proto" 15 || _m_new_ok=0
+      if [ -s /etc/xray-node/nodes/1/fw_info ]; then
+        _wait_node_ports 1 || _m_new_ok=0
+      else
+        wait_for_port "$_m_port" "$_m_proto" 15 || _m_new_ok=0
+      fi
       if [ "$_m_new_ok" = 1 ]; then
         if [ "$_m_manager" = systemd ]; then
           systemctl is-active --quiet "$_m_new_unit" || _m_new_ok=0
@@ -7464,7 +7435,7 @@ _apt_do() {
   _ad="$1"; _ato="$2"; shift 2
   [ "$1" = "--" ] && shift
   if [ -z "${_dep_log:-}" ]; then
-    _dep_log=$(mktemp "${TMPDIR:-/tmp}/xray-dep-apt.XXXXXX" 2>/dev/null) || _dep_log="/tmp/xray-dep-apt.$$.log"
+    _dep_log=$(mktemp "${TMPDIR:-/tmp}/xray-dep-apt.XXXXXX" 2>/dev/null) || { warn "无法创建安装日志"; return 1; }
   fi
   _an=0
   while [ "$_an" -lt 10 ]; do
@@ -7474,8 +7445,7 @@ _apt_do() {
     # 单次尝试卡满整个超时、重试逻辑还检测不到——看着就像"卡住不动"。
     # 心跳：apt 的输出被吞掉了，单次尝试最长 $_ato 秒；每 30 秒报一次"还在装"，
     # 免得小白以为卡死。
-    ( _timeout_cmd "$_ato" apt-get -o DPkg::Lock::Timeout=120 "$@" >"$_dep_log" 2>&1
-      echo "$?" >"$_dep_log.rc" ) &
+    _timeout_cmd "$_ato" apt-get -o DPkg::Lock::Timeout=120 "$@" >"$_dep_log" 2>&1 &
     _apt_pid=$!
     _apt_waited=0
     while kill -0 "$_apt_pid" 2>/dev/null; do
@@ -7485,8 +7455,8 @@ _apt_do() {
         printf "还在安装中，已等待 %s 秒（机器慢时会久一点，正常）…\n" "$_apt_waited"
       fi
     done
-    wait "$_apt_pid" 2>/dev/null
-    _apt_rc=$(cat "$_dep_log.rc" 2>/dev/null); rm -f "$_dep_log.rc"
+    _apt_rc=0
+    wait "$_apt_pid" 2>/dev/null || _apt_rc=$?
     if [ "$_apt_rc" = "0" ]; then return 0; fi
     # 仅在确实报 dpkg interrupted 时修复并重试；纯网络超时（124）直接返回让 _pkg_add 尽快切换 IPv4，
     # 且修复输出不覆盖 $_dep_log，保留 apt-get 的真实报错给 _dep_fail 展示。
@@ -7536,8 +7506,9 @@ _have_pkgman() {
 _pkg_updated=0
 _pkg_add() { # _pkg_add 描述 包名…
   _pa_desc="$1"; shift
+  _pa_rc=0
   if [ -z "${_dep_log:-}" ]; then
-    _dep_log=$(mktemp "${TMPDIR:-/tmp}/xray-dep-apt.XXXXXX" 2>/dev/null) || _dep_log="/tmp/xray-dep-apt.$$.log"
+    _dep_log=$(mktemp "${TMPDIR:-/tmp}/xray-dep-apt.XXXXXX" 2>/dev/null) || { warn "无法创建安装日志"; return 1; }
   fi
   if command -v apt-get >/dev/null 2>&1; then
     export DEBIAN_FRONTEND=noninteractive
@@ -7549,32 +7520,33 @@ _pkg_add() { # _pkg_add 描述 包名…
     fi
     _apt_do "$_pa_desc" 300 -- install -y -qq "$@" \
       || _apt_do "${_pa_desc}（改走 IPv4）" 300 -- -o Acquire::ForceIPv4=true install -y "$@" \
-      || _dep_fail
-    rm -f "$_dep_log" "$_dep_log.rc"
+      || { _dep_fail; _pa_rc=1; }
+    rm -f "$_dep_log"
     _dep_log=""
     unset DEBIAN_FRONTEND
-    return 0
+    return "$_pa_rc"
   fi
   printf "%s…\n" "$_pa_desc"
   if command -v apk >/dev/null 2>&1; then
-    _timeout_cmd 300 apk add --wait 90 --no-cache "$@" >"$_dep_log" 2>&1 || _dep_fail
+    _timeout_cmd 300 apk add --wait 90 --no-cache "$@" >"$_dep_log" 2>&1 || { _dep_fail; _pa_rc=1; }
   elif command -v dnf >/dev/null 2>&1; then
     _timeout_cmd 300 dnf install -y -q "$@" >"$_dep_log" 2>&1 \
       || _timeout_cmd 300 dnf install -y -q --setopt=ip_resolve=4 "$@" >"$_dep_log" 2>&1 \
-      || _dep_fail
+      || { _dep_fail; _pa_rc=1; }
   elif command -v yum >/dev/null 2>&1; then
-    _timeout_cmd 300 yum install -y -q "$@" >"$_dep_log" 2>&1 || _dep_fail
+    _timeout_cmd 300 yum install -y -q "$@" >"$_dep_log" 2>&1 || { _dep_fail; _pa_rc=1; }
   elif command -v pacman >/dev/null 2>&1; then
-    _timeout_cmd 300 pacman -Sy --noconfirm --needed "$@" >"$_dep_log" 2>&1 || _dep_fail
+    _timeout_cmd 300 pacman -Sy --noconfirm --needed "$@" >"$_dep_log" 2>&1 || { _dep_fail; _pa_rc=1; }
   elif command -v zypper >/dev/null 2>&1; then
-    _timeout_cmd 300 zypper --non-interactive install "$@" >"$_dep_log" 2>&1 || _dep_fail
+    _timeout_cmd 300 zypper --non-interactive install "$@" >"$_dep_log" 2>&1 || { _dep_fail; _pa_rc=1; }
   else
-    rm -f "$_dep_log" "$_dep_log.rc"
+    rm -f "$_dep_log"
     _dep_log=""
     return 1
   fi
-  rm -f "$_dep_log" "$_dep_log.rc"
+  rm -f "$_dep_log"
   _dep_log=""
+  return "$_pa_rc"
 }
 if _have_curl; then
   info "curl 已有，直接跳过安装"
@@ -7599,7 +7571,7 @@ else
     _pkg_add "curl 没装上，改装 wget" wget
     hash -r 2>/dev/null || true
   fi
-  if [ -n "${_dep_log:-}" ]; then rm -f "$_dep_log" "$_dep_log.rc"; _dep_log=""; fi
+  if [ -n "${_dep_log:-}" ]; then rm -f "$_dep_log"; _dep_log=""; fi
   if _have_curl; then
     info "curl 已装好，继续"
   elif _have_gnu_wget; then
@@ -7747,12 +7719,10 @@ _update_one_core() (
     _u_id=$(basename "$_ud2")
     _svc_restart "$_u_id"
     # 读出该节点端口，硬检查真的在监听
-    _u_port=""; _u_proto="tcp"
-    if _u_pp=$(_node_port "$_u_id"); then set -- $_u_pp; _u_port="$1"; _u_proto="$2"; fi
-    if [ -n "$_u_port" ] && wait_for_port "$_u_port" "$_u_proto" 15; then
-      info "节点 $_u_id 升级成功：端口 $_u_port/$_u_proto 监听正常，配置未变"
+    if _wait_node_ports "$_u_id"; then
+      info "节点 $_u_id 升级成功：全部端口监听正常，配置未变"
     else
-      warn "节点 $_u_id 更新后端口没监听（端口：${_u_port:-未知}）"
+      warn "节点 $_u_id 更新后端口没监听或端口记录缺失"
       _u_failed="$_u_failed $_u_id"
     fi
   done
@@ -7774,9 +7744,7 @@ _update_one_core() (
         _rid=$(basename "$_rd")
         _svc_restart "$_rid"
         sleep 1
-        _r_port=""; _r_proto="tcp"
-        if _r_pp=$(_node_port "$_rid"); then set -- $_r_pp; _r_port="$1"; _r_proto="$2"; fi
-        if [ -n "$_r_port" ] && wait_for_port "$_r_port" "$_r_proto" 15; then
+        if _wait_node_ports "$_rid"; then
           info "节点 $_rid 已回滚到旧版本，恢复正常"
         else
           _u_rb_bad="$_u_rb_bad $_rid"
@@ -9465,3 +9433,4 @@ if [ "$NODE_KIND" = "timed" ]; then
 fi
 printf "完整参数（端口、密码、Surge / Clash 配置等）输入 jiedian all 查看；管理节点输入 shanjiedian。\n"
 printf "以后想打开主菜单（更新内核、添加节点、节点管理），直接输入 gl。\n"
+# xray-node-install-end

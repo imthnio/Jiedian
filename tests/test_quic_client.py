@@ -285,7 +285,7 @@ class MigrationTest(unittest.TestCase):
             'wait_for_port() { printf "wait %s %s\\n" "$1" "$2" >> "$LOG"; [ "$PORT_OK" = 1 ]; }\n'
             f'XRAY_BIN={xray_bin}; SB_BIN=/nonexistent\n'
         )
-        func = between("_quic_unblock_all() {", "\n_hy_fix_existing_ipv6() {")
+        func = between("_wait_node_ports() {", "\n_ver_num() {") + between("_quic_unblock_all() {", "\n_hy_fix_existing_ipv6() {")
         return sh(stubs + helpers() + "\n" + func + "\n_quic_unblock_all",
                   {"XRAY_NODES_DIR": str(self.nodes), "LOG": str(self.log), "PORT_OK": "1" if port_ok else "0"})
 

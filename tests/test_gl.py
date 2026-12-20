@@ -17,7 +17,7 @@ for a in "$@"; do
   if [ "$prev" = "-o" ]; then out=$a; fi
   prev=$a
 done
-printf '#!/bin/sh\\necho NEW-MENU "$@"\\n' > "$out"
+printf '#!/bin/sh\\necho NEW-MENU "$@"\\n# xray-node-install-end\\n' > "$out"
 """
 # 下到一半断了：文件开头是 #!，但 curl 报失败
 CURL_PARTIAL = """#!/bin/sh
@@ -76,6 +76,19 @@ class GlTest(unittest.TestCase):
         self.assertIn("NEW-MENU x", r.stdout, r.stdout + r.stderr)
         self.assertIn("NEW-MENU", self.cache.read_text())
 
+    def test_gl_keeps_cache_after_successful_transfer_with_bad_syntax(self):
+        self.write_gl()
+        result = self.run_gl(CURL_OK.replace("echo NEW-MENU", "if NEW-MENU"))
+        self.assertIn("OLD-MENU", result.stdout)
+        self.assertIn("OLD-MENU", self.cache.read_text())
+        self.assertEqual(list(self.cache.parent.iterdir()), [self.cache])
+
+    def test_gl_rejects_truncated_file_even_if_shell_syntax_is_valid(self):
+        self.write_gl()
+        result = self.run_gl(CURL_OK.replace("# xray-node-install-end", ""))
+        self.assertIn("OLD-MENU", result.stdout)
+        self.assertNotIn("NEW-MENU", self.cache.read_text())
+
     def test_gl_falls_back_to_saved_copy(self):
         self.write_gl()
         r = self.run_gl(CURL_FAIL)
@@ -117,13 +130,13 @@ class GlTest(unittest.TestCase):
             "done\n"
             "out=; prev=\n"
             "for a in \"$@\"; do [ \"$prev\" = \"-O\" ] && out=$a; prev=$a; done\n"
-            "printf '#!/bin/sh\\necho BB-WGET-OK\\n' > \"$out\"\n"
+            "printf '#!/bin/sh\\necho BB-WGET-OK\\n# xray-node-install-end\\n' > \"$out\"\n"
         )
         (self.mock / "wget").chmod(0o755)
         # 用一个没有 curl 的 PATH
         (self.mock / "id").write_text("#!/bin/sh\necho 0\n")
         (self.mock / "id").chmod(0o755)
-        for tool in ("sh", "dirname", "mkdir", "rm", "mv", "chmod", "head", "grep", "tail", "sed"):
+        for tool in ("sh", "mktemp", "dirname", "mkdir", "rm", "mv", "chmod", "head", "grep", "tail", "sed"):
             p = subprocess.run(["sh", "-c", f"command -v {tool}"], capture_output=True, text=True).stdout.strip()
             if p and not (self.mock / tool).exists():
                 (self.mock / tool).symlink_to(p)

@@ -31,7 +31,7 @@
 | 仓库文件 | 作用 |
 |---|---|
 | `README.md` | 给用户看的说明，内容尽量少。**里面那一行安装命令是唯一入口**：自动识别系统、没 curl 先装、DNS 坏了换、GitHub 连不上换镜像，然后下载 `install.sh` 运行。 |
-| `install.sh` | 全部逻辑，一个 POSIX sh 文件，约 9000 行。装节点、更新内核、节点管理都在这里。开头是很长的注释（用法和“名词小词典”），后面按 `# ---------- 编号. 标题 ----------` 分节（搜 `# ----------` 看目录）。 |
+| `install.sh` | 全部逻辑，一个 POSIX sh 文件，约 9400 行。装节点、更新内核、节点管理都在这里。开头是很长的注释（用法和“名词小词典”），后面按 `# ---------- 编号. 标题 ----------` 分节（搜 `# ----------` 看目录）。 |
 | `AGENTS.md` | 本文件：给所有 AI 和维护者看的唯一手册（开发规矩 + 排障手册 + 历史故障）。 |
 | `tests/*.py` | Python unittest。从 `install.sh` / `README.md` 里切出片段，用假命令（stub）在本机跑。 |
 
@@ -80,12 +80,26 @@
 - **只有一条，不要再加 `bash <(curl …)` 那种短命令。** Alpine 默认没有 bash 也没有 curl，短命令在那里根本跑不起来。所有“自动识别”都必须放在这一行里。
 - README 只放这一行和必要的几句话，不要写长篇说明（作者要求）。
 - **必须是一行**，不能用 heredoc（`<<`），否则粘贴后会卡在 `>` 提示符。
-- **长度必须少于 1800 个字符**（有测试）。Alpine 的 busybox ash 一行只收 2046 个字符，多出来的直接丢掉，命令没收尾就停在 `>`，用户看到的是“运行到一半卡住”。往命令里加东西之前先数：`grep '^PATH=' README.md | python3 -c 'import sys; print(len(sys.stdin.read().strip()))'`。
+- **长度必须少于 1800 个字符**（有测试）。Alpine 的 busybox ash 一行只收 2046 个字符，多出来的直接丢掉，命令没收尾就停在 `>`，用户看到的是“运行到一半卡住”。往命令里加东西之前先数：`grep '^[(]export PATH=' README.md | python3 -c 'import sys; print(len(sys.stdin.read().strip()))'`。
 - **代码框里只能有这一行命令**，不能有 `#` 注释行。GitHub 的复制按钮会复制整个代码框，多出来的行会被粘贴进终端，被当成对安装提问的回答。步骤说明写在代码框外面。
 - 改了这条命令，除了跑测试，还要在一台 Alpine 上真的粘贴一次（测试用的是 `sh -c`，不经过终端，量不出行长上限，做法见第 8 节）。
 - 必须能在 dash 里解析通过（有测试）。
 - 每一步先打一行字（`[1/3] 检查 DNS` 这种），否则用户会以为卡死了。
 - **出错时必须让用户看得到真实报错。** 不要用 `2>/dev/null` 把错误整个吞掉。失败时至少打出最后几行错误，这样用户把输出发来，一眼就能看出原因。
+
+每次修改 `install.sh` 都要同步 README 中的 SHA256，再运行测试。保留脚本末尾的 `# xray-node-install-end`，供 `gl` 识别截断下载。在仓库根目录执行以下命令同步摘要。
+
+```bash
+python3 - <<'PYTHON'
+import hashlib, re
+from pathlib import Path
+p = Path("README.md")
+digest = hashlib.sha256(Path("install.sh").read_bytes()).hexdigest()
+text, count = re.subn(r"(?<=echo )[a-f0-9]{64}", digest, p.read_text())
+assert count == 1
+p.write_text(text)
+PYTHON
+```
 
 ### 跟用户交互
 
@@ -135,7 +149,7 @@ dash -n install.sh   # 有 dash 时跑一下
 cd tests && python3 -m unittest discover
 ```
 
-- 两百多个用例，大约 1 到 2 分钟跑完，**必须全部通过才能推送**。macOS 和 Linux 都能跑。
+- 三百多个用例，大约 1 到 2 分钟跑完，**必须全部通过才能推送**。macOS 和 Linux 都能跑。
 - 测试用 `between("开始标记", "结束标记")` 从 `install.sh` 里切出函数单独运行。**这些标记就是 `install.sh` 里的注释行或函数开头**（例如 `# 有没有 IPv4 默认路由`、`_have_curl() {`）。改了这些注释或函数名，对应测试会找不到片段而失败，要同时改测试。
 - README 里的安装命令会被测试原样取出来运行（换掉下载地址和 PATH），所以命令里这三段文字不能改写法：`PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"`、`R=/etc/resolv.conf;`、完整的 `raw.githubusercontent.com` 网址。
 - 修 bug 时，先写一个能复现这个 bug 的用例，再修。
@@ -157,6 +171,7 @@ cd tests && python3 -m unittest discover
 | `tests/test_wgluodi.py` | 和 WireGuard 落地脚本的配合 |
 | `tests/test_snell.py` | Snell v5 / v6 下载、校验、配置、客户端行、生命周期与全面检查修复回归 |
 | `tests/test_socks5.py` | SOCKS5 协议配置、链接、Loon / Surge / mihomo / Telegram 行、jiedian 展示与全面检查修复回归 |
+| `tests/test_audit.py` | 入口摘要、DNS 失败恢复、临时文件、接口地址、下载校验和升级回滚 |
 | `tests/test_round_fixes.py` | 历次全面检查修掉的零散问题 |
 
 ---
@@ -172,8 +187,8 @@ cd tests && python3 -m unittest discover
 | （什么都没打，停在 `>`） | 命令没被 shell 完整收到 | 见 7.1 |
 | `[1/3] 检查 DNS` | `getent hosts github.com` 或 `nslookup github.com`。解析不了就把 `/etc/resolv.conf` 换成公共 DNS（没有 IPv4 默认路由的机器换成 DNS64），换完再验证，还不通就还原 | `公共 DNS 也不通，DNS 已还原` |
 | `[2/3] 装 curl` | 只有“没有 curl，wget 也不是 GNU 版”时才出现。依次试 apt-get / apk / dnf / yum / pacman | 包管理器自己的报错原样显示 |
-| `[3/3] 下载 <网址>` | 依次试 5 个网址：GitHub 直连、3 个镜像、jsDelivr。有 curl 用 curl，否则用 wget。下载到 `/tmp/xray-install.sh`，退出码为 0 且第一行是 `#!` 才算成功 | 每个失败的网址打一行 `fail: <网址>` 和最后 3 行真实报错；全失败打 `安装脚本没下载下来` |
-| 之后的字都来自 `install.sh` | `sh /tmp/xray-install.sh` | |
+| `[3/3] 下载 <网址>` | 依次试 5 个网址：GitHub 直连、3 个镜像、jsDelivr。有 curl 用 curl，否则用 wget。下载到本次独享的临时目录，下载成功且 SHA256 与入口内的值一致才运行 | 每个失败的网址打一行 `fail:` 和最后 3 行真实报错；全失败打 `安装脚本没下载下来` |
+| 之后的字都来自 `install.sh` | `sh "$F"` | |
 
 ### 第二段：`install.sh`（按 `# ---------- 编号. 标题 ----------` 顺序往下走）
 
@@ -208,7 +223,7 @@ cd tests && python3 -m unittest discover
   1. **命令太长被截断。** Alpine 的登录 shell 是 busybox ash，它的行编辑器一行最多收 **2046 个字符**（实测 Alpine 3.20，busybox 1.36.1；中文算 1 个字符），多出来的直接丢掉。命令尾巴没了，`case … esac`、`for … done` 没收尾，就停在 `>`。bash（Debian / Ubuntu / CentOS）没有这个上限，所以只有 Alpine 出问题，很容易漏测。
   2. **命令里有 heredoc（`<<`）或没配对的引号。**
 - **证据怎么拿**：服务器上 `awk '{print length($0)}' ~/.ash_history` 看最后几行长度。正好 2046 就是被截断了。`sed -n '$p' ~/.ash_history | tail -c 200` 能看到截在哪。
-- **怎么改**：缩短 README 里的命令。现在是 1792 个字符，测试限制在 1800 以内（`tests/test_expire.py` 的 `readme_command`）。超了就砍别的，不要去放宽测试里的上限。
+- **怎么改**：缩短 README 里的命令。本次是 1798 个字符，测试限制在 1800 以内（`tests/test_expire.py` 的 `readme_command`）。超了就砍别的，不要去放宽测试里的上限。
 - **已经用掉的省字办法**：`;` 后面不留空格；`h(){ q command -v $1; }` 代替重复的 `q command -v`；apt 的两次尝试合成函数 `i`；去掉了 zypper 和下载全失败后的 ping 诊断。
 - **还要注意**：命令里不能有 Tab 字符（交互 shell 里会触发补全）；`!` 后面要跟空格或在单引号里（bash 交互模式会把 `!词` 当历史展开）。
 
@@ -236,7 +251,7 @@ cd tests && python3 -m unittest discover
 | `404` / `403` | 镜像站下线或改规则了 | 换掉那个镜像（命令里的 `for u in …`；`install.sh` 里的 `GH_MIRRORS`，两边一起改） |
 | `transfer closed` / 退出码 18 | 下到一半断了 | 已处理：curl 返回非零就不算成功，换下一个网址 |
 
-- 下载成功的判断是“curl 或 wget 返回 0，文件非空，第一行以 `#!` 开头”。镜像站返回一个 HTML 错误页时，靠第一行不是 `#!` 挡住。
+- 下载成功且 `sha256sum -c -` 通过后才运行。出现 `FAILED` 时先重新复制当前 main 的命令，检查镜像是否缓存了旧版本。不要绕过校验。
 
 ### 7.5 `[准备] 检查系统工具…` 卡住或失败
 
@@ -296,6 +311,14 @@ cd tests && python3 -m unittest discover
 
 ---
 
+### 7.13 入口校验、下载和回滚异常
+
+- `gl` 退回本机版本时，检查 GitHub 直连、脚本结束标记和 `sh -n`。README 有版本摘要，可用镜像。内核包也可用镜像，校验值只向官方请求。拿不到可信校验值时停止安装，检查 GitHub API 限流和纯 IPv6 主机的 DNS64。
+- Alpine ARM64 上 Snell v5.0.1 即使装了 gcompat 也可能报 `Not a valid dynamic program`。已在 Alpine 3.20.8 复现。同一安装包在 glibc 环境通过 TCP 和 UDP 监听检查。保留旧内核，换用支持的环境后再试。
+- 更新后只有 TCP 能连时，检查 `fw_info` 中全部端口和协议。`_wait_node_ports` 去重后逐项检查，失败时走回滚。带网卡名的地址要保留冒号后的端口。
+- DNS 备份失败时停止改写。还原失败时保留 `.xray-node-cur`，先核对内容和链接再恢复。临时日志创建失败时检查目录权限和剩余空间，不要删除其他安装任务的目录。
+- 依赖安装报错时检查 `_pkg_add` 的返回值和最后几行包管理器日志。域名中单段最长 63 个字符，整串最长 253 个字符。
+
 ## 8. 怎么在真机上复现（不要靠猜）
 
 用户给了服务器就上去跑。本地测试用的是假命令，真机才有真的 busybox、真的网络。
@@ -306,17 +329,18 @@ cd tests && python3 -m unittest discover
 head -4 /etc/os-release; uname -m; free -m; df -h /
 cat /etc/resolv.conf; ip route; ip -6 route
 tail -5 ~/.ash_history ~/.bash_history 2>/dev/null   # 用户实际粘贴进去的是什么
-ls -la /tmp/xray-install.sh /etc/xray-node 2>&1       # 脚本下载下来没有、装到哪一步
+ls -la /etc/xray-node 2>&1       # 装到哪一步
 cat /sys/fs/cgroup/pids.max /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory.events 2>/dev/null
 ```
 
-`/tmp/xray-install.sh` 不存在，说明问题出在 README 的命令那一段，`install.sh` 根本没开始跑。
+入口结束会清理临时目录。请根据下载网址、校验结果和最后一条安装提示定位失败阶段。
 
 **跑 `install.sh` 并记下每一条命令**（全部回车用默认）：
 
 ```sh
-curl -fsSL -o /tmp/xray-install.sh https://raw.githubusercontent.com/imthnio/VPS-dajianjiedian/main/install.sh
-yes "" | sh -x /tmp/xray-install.sh > /root/run.out 2> /root/run.trace
+umask 077
+curl -fsSL -o /root/xray-install.sh https://raw.githubusercontent.com/imthnio/Jiedian/main/install.sh &&
+  yes "" | sh -x /root/xray-install.sh > /root/run.out 2> /root/run.trace
 tail -n 5 /root/run.trace     # 卡住时，最后一行就是卡住的那条命令
 ```
 
@@ -352,6 +376,9 @@ os.write(fd, b'\x03')
 
 | 现象 | 根本原因 | 修法 | 教训 |
 |---|---|---|---|
+| 下载异常仍试运行、旧仓库名和共享临时文件 | 缺少可信校验或复用固定路径 | 入口绑定摘要，gl 校验结束标记与语法，内核强制校验，独立临时文件 | 同步 README 摘要再推送 |
+| DNS 恢复不完整、端口漏检、依赖失败误报成功 | 备份失败仍继续、仅检查首个协议、清理覆盖退出码 | 保留 DNS 备份，核对多协议，保留失败状态 | 测试失败与还原路径 |
+| Alpine ARM64 加载 Snell v5.0.1 失败 | gcompat 拒绝加载 | 给出 glibc 提示，停止重复安装兼容层 | 版本探测和实际监听都要检查 |
 | 老版单节点迁移失败回滚时新 systemd 服务未被停用残留抢占端口；`xray-node-limit` 的 `_lock()` 在 `exec 8>` 前缺写探测、`_tick()` 与 `_ensure_svc_user()` 仍残留缩进 `: >`、`xray-node-limit` `_ensure()` 未检 `nohup`；无 `nohup` 回退分支在 SSH 断开时被 `SIGHUP` 杀死；`_hy_hop_busy` 在带 Netid 列的 `ss -uln` 下漏检已占 UDP 端口；第 2 节装依赖末尾对空 `_dep_log` 调 `rm -f`；`install_limit_bin`/`_write_gl_cmd` 在 `umask 077` 下新建 bin 目录权限 `0700`；无 `openssl` 时 `_acmesh_renew` 每小时触发 `--renew --force` | 2c 节 `_m_new_unit` 仅在 `_m_new_ok=1` 分支内赋值；`test_round_fixes` 的 `: >` 正则未匹配行首缩进；`xray-node-limit` `_lock`/`_ensure` 漏同步加固；`_hy_hop_busy` 硬编码 `$4`；`_pkg_add` 清空 `_dep_log` 后第 2 节残留裸 `rm -f "$_dep_log"`；`_acmesh_renew` 缺 `openssl` 前置判断 | 2c 节提前赋值 `_m_new_unit`；补齐 `xray-node-limit` `_lock` 写探测、替换两处缩进 `: >` 并加固正则；统一三处后台启动的 `nohup` 检测、`</dev/null` 与 `trap '' HUP` 回退；`_hy_hop_busy` 对齐 `port_in_use` 动态选列与去 `%iface`；第 2 节判空再删 `_dep_log`；`install_limit_bin`/`_write_gl_cmd` 新建目录显式 `chmod 755`；`_acmesh_renew` 前置检查 `openssl`；修正 `test_round_fixes.py` 中间提前 `unittest.main()` | 回归正则要覆盖行首缩进；所有回滚路径要验证失败分支的变量是否已初始化 |
 | Alpine（musl）上安装 Snell v5 / v6 在 SHA256 校验通过后试运行报退出码 127（`not found`）直接失败；每次运行脚本在 `/tmp` 残留空 `xray-dep-apt.XXXXXX` 且二次调用 `_pkg_add`/`_save_fw` 复写已删路径；`xray-node-limit` 残留 `{ : > "$_st.on"`；无 systemd/OpenRC 极简容器缺少 `nohup` 时到期守护与节点启动失败；`jiedian` 展示 Snell 仍写支持 v2rayN | 官方 `snell-server` 动态链接 `ld-linux`/`libstdc++`/`libgcc`，`_dl_snell_inner` 遇 127 未尝试安装 Alpine 兼容层；第 2 节顶层无条件 `mktemp` 创建 `_dep_log` 且 `_save_fw` 调 `_apt_do` 未清理；`test_round_fixes` 正则未覆盖 `{ : >`；`xray-node-expire` 与 `_svc_install` 后台分支未检 `command -v nohup`；`jiedian` 未按 Snell 区分客户端提示 | 新增 `_snell_try_compat`：Alpine 上自动安装 `gcompat libstdc++ libgcc`（失败回退 `libc6-compat libstdc++ libgcc`）并复测，极简非 Alpine 缺 `libstdc++.so` 时自动补装运行库，仍失败展示 `apk` 真实报错；`_dep_log` 改为按需 `mktemp` 并在 `_pkg_add`/`_save_fw`/`_ensure_unzip` 结束后清理置空；`_tick_node` 改为 `{ true > "$_st.on"; }` 并加固正则测试；两处后台启动加 `command -v nohup` 与 `</dev/null`；`jiedian` 对齐第 15 节 Snell 客户端提示 | 对依赖 glibc 的预编译内核，Alpine 上应先自动尝试安装 `gcompat`/`libc6-compat` 兼容层再判失败；临时文件应按需创建并随用随清 |
 | 多用户机器上预建 `/var/tmp/xray-node-dl` 可造成缓存包提权且绕过 SHA256 校验；定时 Hysteria2 节点 `expire` 文件 `0600 root:root` 导致 `xray-node` 用户到期拦截失效；`_apt_do` 网络超时 `124` 误当 dpkg 中断循环重试 10 次并覆写报错日志；`_hy_fix_existing_ipv6` 短路绕过 `bindv6only=1`；`port_in_use`/`wait_for_port` 误匹配 UDP 对端端口；`exec 9>`/`: >` 在 `dash`/`ash` 重定向失败直接崩溃；`gl`/`jiedian`/`shanjiedian` 管道非 root 绕过拦截；`wget` 缺 `-t 2` 或在 BusyBox 传 `-S`；`nohup` 分支泄漏 `GOMEMLIMIT` | `pick_dldir` 用固定目录且缓存复用先解压运行后跳过 `_verify_dl`；第 14 节写 `expire` 在 `_svc_install` 调 `_hy_perms` 之后；`_apt_do` 把 `124` 与 `dpkg was interrupted` 合并且 `>"$_dep_log"` 覆盖原错；`_hy_fix_existing_ipv6` 写成 `[ -n "$_hy6" ] \|\| _v6_listen_ok`；`ss`/`netstat` 整行 `grep` 未限本地列；POSIX 特殊内建 `exec`/`:` 重定向失败中止 shell；`[ -f "$0" ]` 放在非 root 拦截外层；GNU `wget` 选项未按能力检测 | `pick_dldir` 改用 `mktemp -d` + `0700` 且复用缓存前必先 `_verify_dl` 验 SHA256（失败出口清 `$DL_DIR`）；第 14 节写 `expire` 后补 `_hy_perms`；`_apt_do` 仅在报 `dpkg was interrupted` 时修 dpkg 并追加日志，超时 `124` 立即返回切 IPv4；`_hy_fix_existing_ipv6` 始终先检 `_v6_listen_ok`；`port_in_use`/`wait_for_port` 用 `awk` 只匹配本地地址列；全部 `: >` 改 `{ true > ...; }`、`exec` 前先探写权限；非 root 拦截外置；`wget` 区分 GNU/BusyBox；nohup 子 shell 隔离 `GOMEMLIMIT`；`xray-node-limit` 升级后 `arm --restart` 热重启；同步修 OpenRC 日志权限/截断、`/etc/fstab` `644`、`prepare_low_memory` `sysctl boot`、第 15 节 Snell/Hysteria2 提示及 README 容器 DNS 还原 `cp` 回退 | 缓存复用必须先验哈希再解压；超时返回码不能和 dpkg 中断混为一谈；所有 `ss`/`netstat` 检测只能匹配本地地址列 |

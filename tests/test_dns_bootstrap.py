@@ -6,7 +6,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from test_expire import InstallPromptTest, FAIL_STUB, CURL_STUB as CURL_OK
+import test_expire
+from test_expire import FAIL_STUB, CURL_STUB as CURL_OK
 
 
 INSTALLER = Path(__file__).resolve().parents[1] / "install.sh"
@@ -69,8 +70,8 @@ exit 0
 
 
 class BootstrapMirrorTest(unittest.TestCase):
-    run_line = InstallPromptTest.run_line
-    readme_command = InstallPromptTest.readme_command
+    run_line = test_expire.InstallPromptTest.run_line
+    readme_command = test_expire.InstallPromptTest.readme_command
 
     def test_falls_back_to_mirror_when_direct_download_fails(self):
         result, logged, _out = self.run_line(
@@ -93,6 +94,12 @@ class BootstrapMirrorTest(unittest.TestCase):
         self.assertIn("GOT full", result.stdout, result.stdout + result.stderr)
         self.assertIn("transfer closed", result.stdout)
         self.assertIn("https://v6.gh-proxy.org/", logged)
+
+    def test_wrong_digest_rejects_even_valid_shell(self):
+        changed = HTML_CURL_STUB.replace("<html>error</html>", "#!/bin/sh\\necho UNEXPECTED")
+        result, _, _ = self.run_line({"curl": changed}, "#!/bin/sh\necho ORIGINAL\n")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("UNEXPECTED", result.stdout)
 
     def test_html_page_is_not_run_as_installer(self):
         result, _logged, out = self.run_line({"curl": HTML_CURL_STUB}, "#!/bin/sh\nprintf 'GOT ran\\n'\n")
@@ -280,8 +287,8 @@ printf 'nslookup %s\\n' "$*" >> "$LOG"
 
 
 class BootstrapDnsTest(unittest.TestCase):
-    run_line = InstallPromptTest.run_line
-    readme_command = InstallPromptTest.readme_command
+    run_line = test_expire.InstallPromptTest.run_line
+    readme_command = test_expire.InstallPromptTest.readme_command
 
     def run_dns(self, before, good, backup=None, head=None):
         with tempfile.TemporaryDirectory() as temp:

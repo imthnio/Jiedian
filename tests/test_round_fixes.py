@@ -112,7 +112,7 @@ class LatestTagFallbackTest(unittest.TestCase):
         script = (
             "_http_body() { return 22; }\n"
             "curl() { printf '%s' 'https://github.com/SagerNet/sing-box/releases/tag/v1.99.3'; }\n"
-            + between("_latest_tag_web() {", "\n# _cached_ver_ok ")
+            + between("_latest_tag_web() {", "\n# ---------- 小内存机器")
             + "\n_latest_tag SagerNet/sing-box\n"
         )
         result = run_sh(script)
@@ -123,7 +123,7 @@ class LatestTagFallbackTest(unittest.TestCase):
         script = (
             "_http_body() { return 22; }\n"
             "curl() { printf '%s' 'https://github.com/login'; }\n"
-            + between("_latest_tag_web() {", "\n# _cached_ver_ok ")
+            + between("_latest_tag_web() {", "\n# ---------- 小内存机器")
             + "\n_latest_tag SagerNet/sing-box\n"
         )
         result = run_sh(script)
@@ -391,6 +391,7 @@ class Hy2DomainTest(unittest.TestCase):
             "warn() { echo \"WARN $1\"; }\ninfo() { echo \"INFO $1\"; }\ndie() { echo \"DIE $1\"; exit 1; }\n"
             + between("ask() {", "\nrand_hex() {") + "\n"
             + "port_in_use() { case \" " + busy + " \" in *\" $1 \"*) return 0 ;; esac; return 1; }\n"
+            + between("_valid_host() {", "\n_resolve_host() {")
             + between("_hy_ask_domain() {", "\n# REALITY 客户端指纹")
             + "\n_hy_ask_domain\necho \"D=$HY2_DOMAIN T=$HY2_ACME_TYPE H=$HY2_CERT_HOST\"\n"
         )
@@ -575,7 +576,6 @@ class AlpineOpenRCTest(unittest.TestCase):
         self.assertLess(source.index("_openrc_bg() {"), source.index("\nwrite_helper_cmds\n"))
 
     def test_service_rewrite_stops_old_process_first(self):
-        source = INSTALLER.read_text()
         block = between('  elif command -v rc-service >/dev/null 2>&1; then', 'RCEOF')
         self.assertIn('rc-service "$_si_svc" stop', block)
         self.assertIn('pkill -f "$_si_cfg"', between('rc-service "$_si_svc" zap', 'rc-service "$_si_svc" start'))
@@ -970,9 +970,9 @@ class FullAuditRound2FixesTest(unittest.TestCase):
             try:
                 patched = fn.replace("/etc/resolv.conf", str(target))
                 res = subprocess.run(["sh", "-c", f'{patched}\n_resolv_restore "{bak}"\n'], text=True, capture_output=True)
-                self.assertEqual(res.returncode, 0, res.stderr)
                 self.assertEqual(res.stderr.strip(), "")
                 if os.geteuid() != 0:
+                    self.assertNotEqual(res.returncode, 0)
                     self.assertTrue(bak.exists(), "backup must remain when restore write fails")
             finally:
                 target.parent.chmod(0o755)
@@ -997,7 +997,6 @@ class FullAuditRound2FixesTest(unittest.TestCase):
             self.assertFalse(out.exists())
 
     def test_round2_static_safety_and_permissions_guards(self):
-        source = INSTALLER.read_text()
         # 1) OpenRC init 脚本统一 chmod 755（避免 umask 077 下变成 0700）
         self.assertIn("chmod 755 /etc/init.d/${_si_svc}", between("_svc_install() {", "\n_svc_restart() {"))
         self.assertIn("chmod 755 /etc/init.d/xray-node-expire", between("arm_expire_watch() {", "\n# ---------- 设备数量限制"))

@@ -413,7 +413,6 @@ class InstallerWiringTest(unittest.TestCase):
         self.assertNotIn("trap - INT TERM HUP", dns_off)
 
     def test_delete_and_uninstall_remove_watch(self):
-        source = INSTALLER.read_text()
         expire = between("_delete_node() {", "\n}\n")
         self.assertIn('"$_x_watch" acme-drop "$_d_id"', expire)
         self.assertIn('"$_x_watch" arm', expire)
