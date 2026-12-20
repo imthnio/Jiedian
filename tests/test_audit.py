@@ -155,5 +155,140 @@ _pkg_add install unzip
         self.assertFalse(re.findall(r'/tmp/xray-[\w-]+\.\$\$', SCRIPT))
 
 
+class PersistenceTest(unittest.TestCase):
+    def test_node_summary_write_failure_is_not_success(self):
+        save = between("# ---------- 14. 保存 + jiedian 命令", "\nwrite_helper_cmds")
+        with tempfile.TemporaryDirectory() as temp:
+            node = Path(temp) / "missing"
+            result = run_shell(f'NODE_DIR="{node}"\n' + """
+die() { echo "$1"; exit 1; }
+NODE_KIND=permanent
+PROTO=socks5
+_cq_loon_line() { :; }
+_cq_section() { :; }
+""" + save)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("节点资料", result.stdout)
+
+    def test_node_summary_commit_failure_keeps_original(self):
+        save = between("# ---------- 14. 保存 + jiedian 命令", "\nwrite_helper_cmds")
+        with tempfile.TemporaryDirectory() as temp:
+            node = Path(temp)
+            original = node / 'node.txt'
+            original.write_text('existing\n')
+            result = run_shell(f'NODE_DIR="{node}"\n' + """
+die() { echo "$1"; exit 1; }
+mv() { return 1; }
+NODE_KIND=permanent
+PROTO=socks5
+_cq_loon_line() { :; }
+_cq_section() { :; }
+""" + save)
+            self.assertEqual(original.read_text(), 'existing\n')
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(list(node.iterdir()), [original])
+
+    def test_metadata_failure_stops_before_service(self):
+        code = between('# ---------- 11. 开机自启', 'step "[服务] 设置开机自启')
+        for field in ('core', 'link_port'):
+            with self.subTest(field=field), tempfile.TemporaryDirectory() as temp:
+                (Path(temp) / field).mkdir()
+                result = run_shell('die() { exit 1; }\n' + f'NODE_DIR="{temp}"\n' + code + '\necho REACHED_SERVICE')
+                self.assertNotEqual(result.returncode, 0)
+
+    def test_uninstall_stops_before_removing_shared_files(self):
+        # 只取删除循环，绝不执行真实卸载命令。
+        code = between('_uninstall_all() {', '  # 巡检（每分钟检查端口跳跃规则')
+        with tempfile.TemporaryDirectory() as temp:
+            (Path(temp) / '1').mkdir()
+            result = run_shell(f'NODES_DIR="{temp}"\n' + code + """
+  echo REMOVING_SHARED
+}
+_del_node() { return 1; }
+_uninstall_all
+""")
+            self.assertNotIn('REMOVING_SHARED', result.stdout)
+            self.assertNotEqual(result.returncode, 0)
+
+    def test_main_menu_propagates_management_failure(self):
+        option = next(line for line in SCRIPT.splitlines() if '3) write_helper_cmds; sh ' in line)
+        result = run_shell('write_helper_cmds() { :; }\nsh() { return 7; }\ncase 3 in\n' + option + '\nesac')
+        self.assertEqual(result.returncode, 7)
+
+    def test_delete_menu_propagates_node_failure(self):
+        code = between('      _found=0\n      for _cand in $_n_ids;', '\n    fi\n    ;;\nesac\nXZEOF')
+        result = run_shell('_sel=1; _n_ids=1; _del_node() { return 1; }\n' + code)
+        self.assertNotEqual(result.returncode, 0)
+
+    def test_limit_save_and_clear_failures_do_not_report_success(self):
+        code = between('_limit_menu() {', '\n_n_count=0')
+        for value in ('0', '2'):
+            with self.subTest(value=value), tempfile.TemporaryDirectory() as temp:
+                (Path(temp) / '1' / 'limit').mkdir(parents=True)
+                helper = Path(temp) / 'helper'
+                helper.write_text('#!/bin/sh\nexit 0\n')
+                helper.chmod(0o755)
+                result = run_shell(code.replace('/usr/local/bin/xray-node-limit', str(helper)) + f"""
+NODES_DIR="{temp}"
+_n_ids=1
+_clean_choice() {{ printf '%s' "$1"; }}
+_limit_menu <<INPUT
+1
+{value}
+INPUT
+""")
+                self.assertNotIn('已改成', result.stdout)
+                self.assertNotIn('已设成', result.stdout)
+                self.assertNotEqual(result.returncode, 0)
+
+    def firewall(self, output, query=1, reload_ok=True):
+        code = between('_fw_allow() {', '\n# ---------- 定时节点')
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            commands = root / 'bin'
+            commands.mkdir()
+            for cmd in ('grep', 'tr'):
+                (commands / cmd).symlink_to(shutil.which(cmd))
+            fw = commands / 'firewall-cmd'
+            fw.write_text(f"""#!/bin/sh
+echo "$*" >> "$LOG"
+case "$*" in
+  *--query-port=*) exit {query} ;;
+  --reload) exit {0 if reload_ok else 1} ;;
+esac
+exit 0
+""")
+            fw.chmod(0o755)
+            log = root / 'calls'
+            result = run_shell(code + f"""
+PATH="{commands}"
+export LOG="{log}"
+info() {{ :; }}
+warn() {{ echo "$1"; }}
+iptables() {{ echo "$*" >> "$LOG"; [ "$1" != -C ]; }}
+_fw_allow 23456 tcp 4 "{root / output}" 1
+""")
+            rec = root / 'fw_info'
+            return result, log.read_text(), rec.read_text() if rec.exists() else ''
+
+    def test_firewall_write_failure_undoes_new_rules(self):
+        result, calls, _ = self.firewall("missing/fw_info")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('--permanent --remove-port=23456/tcp', calls)
+        self.assertIn('-D INPUT -p tcp --dport 23456 -j ACCEPT', calls)
+
+    def test_preexisting_permanent_rule_is_never_claimed(self):
+        result, calls, record = self.firewall("fw_info", query=0)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn('--permanent --add-port=', calls)
+        self.assertIn('--add-port=23456/tcp', calls)
+        self.assertEqual(record.split()[3], '0')
+
+    def test_failed_reload_does_not_leave_permanent_change(self):
+        _, calls, record = self.firewall("fw_info", reload_ok=False)
+        self.assertIn('--permanent --remove-port=23456/tcp', calls)
+        self.assertEqual(record.split()[3], '0')
+
+
 if __name__ == '__main__':
     unittest.main()

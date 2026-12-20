@@ -1097,12 +1097,30 @@ _fw_allow() {
       fi
     fi
     if command -v firewall-cmd >/dev/null 2>&1; then
-      if firewall-cmd --list-ports 2>/dev/null | tr ' ' '\n' | grep -qx "${_fa_port}/${_fa_proto}"; then
-        :
-      elif firewall-cmd --permanent --add-port="$_fa_port"/"$_fa_proto" >/dev/null 2>&1 \
-        && firewall-cmd --reload >/dev/null 2>&1; then
-        _FWL_ADDED=1
-        info "firewalld 已放行 ${_fa_port}/${_fa_proto}"
+      _fa_rule="$_fa_port/$_fa_proto"
+      if ! _fa_active=$(firewall-cmd --list-ports 2>/dev/null); then
+        warn "读不到 firewalld 运行规则，未改动 firewalld"
+      elif ! printf '%s\n' "$_fa_active" | tr ' ' '\n' | grep -qx "$_fa_rule"; then
+        # 永久规则可能还没生效。只激活它，删节点时保留用户自己的规则。
+        _fa_rc=0
+        firewall-cmd --permanent --query-port="$_fa_rule" >/dev/null 2>&1 || _fa_rc=$?
+        case "$_fa_rc" in
+          0) firewall-cmd --add-port="$_fa_rule" >/dev/null 2>&1 || warn "firewalld 未能激活 $_fa_rule" ;;
+          1)
+            if firewall-cmd --permanent --add-port="$_fa_rule" >/dev/null 2>&1; then
+              if firewall-cmd --reload >/dev/null 2>&1; then
+                _FWL_ADDED=1
+                info "firewalld 已放行 $_fa_rule"
+              else
+                warn "firewalld 重载失败，正在撤销新增的 $_fa_rule"
+                firewall-cmd --permanent --remove-port="$_fa_rule" >/dev/null 2>&1 || warn "请手动检查 firewalld 永久规则 $_fa_rule"
+              fi
+            else
+              warn "firewalld 未能放行 $_fa_rule"
+            fi
+            ;;
+          *) warn "读不到 firewalld 永久规则，未改动 firewalld" ;;
+        esac
       fi
     fi
   fi
@@ -1114,7 +1132,23 @@ _fw_allow() {
     fi
   fi
   if [ -n "$_fa_file" ]; then
-    echo "$_fa_port $_fa_proto $_UFW_ADDED $_FWL_ADDED $_IPT_ADDED $_fa_family" >> "$_fa_file"
+    if ! echo "$_fa_port $_fa_proto $_UFW_ADDED $_FWL_ADDED $_IPT_ADDED $_fa_family" >> "$_fa_file"; then
+      _fa_rule="$_fa_port/$_fa_proto"
+      warn "写不了防火墙记录，正在撤销本次新增的 $_fa_rule"
+      if [ "$_IPT_ADDED" = "1" ]; then
+        "$_IPT_BIN" -D INPUT -p "$_fa_proto" --dport "$_fa_port" -j ACCEPT >/dev/null 2>&1 || warn "请手动检查 $_IPT_BIN 规则 $_fa_rule"
+        _IPT_ADDED=0
+      fi
+      if [ "$_FWL_ADDED" = "1" ]; then
+        if ! firewall-cmd --permanent --remove-port="$_fa_rule" >/dev/null 2>&1 || ! firewall-cmd --reload >/dev/null 2>&1; then
+          warn "请手动检查 firewalld 规则 $_fa_rule"
+        fi
+      fi
+      if [ "$_UFW_ADDED" = "1" ]; then
+        ufw delete allow "$_fa_rule" >/dev/null 2>&1 || warn "请手动检查 ufw 规则 $_fa_rule"
+      fi
+      return 1
+    fi
   fi
 }
 
@@ -4432,7 +4466,10 @@ _uninstall_all() {
   echo "正在删除全部节点并卸载…"
   for _d in "$NODES_DIR"/*/; do
     [ -d "$_d" ] || continue
-    _del_node "$(basename "$_d")" skip_confirm
+    _del_node "$(basename "$_d")" skip_confirm || {
+      echo "节点未全部删除，已停止卸载，保留其余节点和公共文件" >&2
+      return 1
+    }
   done
   # 巡检（每分钟检查端口跳跃规则、证书端口的小程序）也卸掉
   [ -x /usr/local/bin/xray-node-watch ] && /usr/local/bin/xray-node-watch disarm >/dev/null 2>&1
@@ -4499,7 +4536,7 @@ _uninstall_all() {
     userdel xray-node >/dev/null 2>&1 || true
   fi
   # 删掉配置、节点、日志
-  rm -rf /etc/xray-node
+  rm -rf /etc/xray-node || { echo "未能删除配置目录，已停止卸载" >&2; return 1; }
   rm -f /var/log/xray-node-*.log
   rm -f /etc/sysctl.d/99-xray-node-bbr.conf
   rm -f /usr/local/bin/jiedian
@@ -4561,7 +4598,7 @@ _limit_menu() {
   esac
   _lm_n=$(printf '%s' "$_lm_n" | sed 's/^0*//')
   if [ -z "$_lm_n" ]; then
-    rm -f "$NODES_DIR/$_lm_sel/limit"
+    rm -f "$NODES_DIR/$_lm_sel/limit" || { echo "未能解除设备数量限制，请检查目录权限" >&2; return 1; }
     [ -x "$_lm_bin" ] && "$_lm_bin" clear "$_lm_sel" >/dev/null 2>&1
     [ -x "$_lm_bin" ] && "$_lm_bin" arm >/dev/null 2>&1
     echo "节点 $_lm_sel 已改成不限制设备数量，被挤掉的设备也都放开了。"
@@ -4579,8 +4616,14 @@ _limit_menu() {
     echo "这台机器没有修改防火墙的权限（或没装 nft / iptables，容器 VPS 常见），无法把超出的设备挡在节点外面，设了也不会生效。没有改动。"
     return 0
   fi
-  printf '%s\n' "$_lm_n" > "$NODES_DIR/$_lm_sel/limit"
-  chmod 600 "$NODES_DIR/$_lm_sel/limit" 2>/dev/null
+  _lm_file="$NODES_DIR/$_lm_sel/limit"
+  _lm_tmp=$(mktemp "$_lm_file.XXXXXX") || { echo "无法创建设备数量限制临时文件" >&2; return 1; }
+  printf '%s\n' "$_lm_n" > "$_lm_tmp" && chmod 600 "$_lm_tmp" &&
+    [ ! -d "$_lm_file" ] && mv -f "$_lm_tmp" "$_lm_file" || {
+      rm -f "$_lm_tmp"
+      echo "未能保存设备数量限制，请检查磁盘空间和目录权限" >&2
+      return 1
+    }
   "$_lm_bin" arm >/dev/null 2>&1
   _lm_rc=$?
   echo "节点 $_lm_sel 已设成：同一时间最多 $_lm_n 台设备。几秒内生效。"
@@ -4649,7 +4692,7 @@ case "$_sel" in
       for _cand in $_n_ids; do
         if [ "$_cand" = "$_sel" ]; then
           _found=1
-          _del_node "$_sel"
+          _del_node "$_sel" || exit $?
           break
         fi
       done
@@ -7358,7 +7401,7 @@ if [ "$_NODE_COUNT" -gt 0 ]; then
     # 那个函数在后面“2. 装依赖”才定义，在这里就跑会报 _apt_do: not found。
     1) UPDATE_MODE=1; HY_IPV6_FIXED=0; break ;;
     2) _choose_node_kind; _KIND_CHOSEN=1; break ;;
-    3) write_helper_cmds; sh /usr/local/bin/shanjiedian; exit 0 ;;
+    3) write_helper_cmds; sh /usr/local/bin/shanjiedian; exit $? ;;
     4|n|N|no|NO) echo "已取消"; exit 0 ;;
     5) _ipv6_switch_menu ;;
     *) warn "没有这个选项，请重新选择" ;;
@@ -8649,9 +8692,9 @@ fi
 # ---------- 11. 开机自启（每个节点独立服务，互不干扰） ----------
 # 注册成系统服务并立刻启动，以后服务器重启也会自动启动。
 # 先记下这个节点用的内核，_svc_install 要读它
-echo "$CORE" > "$NODE_DIR/core" 2>/dev/null
+echo "$CORE" > "$NODE_DIR/core" 2>/dev/null || die "无法保存节点内核类型"
 # 公网映射端口也记一下（NAT 小鸡上和本机端口不同）。wg-luodi 靠它认出“你说的端口”是哪个节点。
-echo "$LINK_PORT" > "$NODE_DIR/link_port" 2>/dev/null
+echo "$LINK_PORT" > "$NODE_DIR/link_port" 2>/dev/null || die "无法保存公网映射端口"
 step "[服务] 设置开机自启…"
 # 申请证书时 Let's Encrypt 要从外面连 TCP 80（或 443），所以启动前先放行。
 # 放行了哪些记在节点目录的 fw_acme 里：装到一半失败时撤销；申请成功后先关上，
@@ -8667,7 +8710,7 @@ if [ "$PROTO" = "hy2" ] && [ -n "$HY2_DOMAIN" ]; then
   if [ -n "$_hy_both" ]; then _acme_fams="4 6"; else _acme_fams="$IPVER"; fi
   _acme_front=1
   for _acme_fam in $_acme_fams; do
-    _fw_allow "$_acme_port" tcp "$_acme_fam" "$NODE_DIR/fw_acme" "$_acme_front"
+    _fw_allow "$_acme_port" tcp "$_acme_fam" "$NODE_DIR/fw_acme" "$_acme_front" || die "无法保存防火墙记录"
     [ "$_IPT_ADDED" = "1" ] && _save_fw "$_acme_fam"
     _acme_front=0
   done
@@ -8896,7 +8939,7 @@ esac
 # 逐个协议放行，并记到该节点的 fw_info 里给 shanjiedian 用：
 # 只删我们亲手加的规则，用户机器上本来就有的不碰。
 # 新节点编号不会重用，不可能有旧规则残留，无需清理。
-{ true > "$NODE_DIR/fw_info"; } 2>/dev/null || true
+{ true > "$NODE_DIR/fw_info"; } 2>/dev/null || die "写不了防火墙记录"
 # 双栈监听的节点（同时收 IPv4 和 IPv6），IPv4 和 IPv6 的防火墙要分别放行。
 # 端口跳跃的跳跃端口不用在本机防火墙放行：nat 转发发生在防火墙检查之前，
 # 防火墙看到的已经是主端口。云服务器的安全组在机器外面，那里还是要放行跳跃端口。
@@ -8936,7 +8979,7 @@ _fw_front=1
 for _fw_family in $_FW_FAMILIES; do
   for _fw_port in $_FW_PORT_LIST; do
     for _np in $_FW_PROTOS; do
-      _fw_allow "$_fw_port" "$_np" "$_fw_family" "$NODE_DIR/fw_info" "$_fw_front"
+      _fw_allow "$_fw_port" "$_np" "$_fw_family" "$NODE_DIR/fw_info" "$_fw_front" || die "无法保存防火墙记录"
       if [ "$_IPT_ADDED" = "1" ]; then
         if [ "$_fw_family" = "6" ]; then _FW_SAVE6=1; else _FW_SAVE4=1; fi
       fi
@@ -8954,7 +8997,7 @@ if [ "$PROTO" = "hy2" ]; then
   _fw_front=1
   for _fw_family in $_FW_FAMILIES; do
     for _fw_port in $_hy_tcp_ports; do
-      _fw_allow "$_fw_port" tcp "$_fw_family" "$NODE_DIR/fw_info" "$_fw_front"
+      _fw_allow "$_fw_port" tcp "$_fw_family" "$NODE_DIR/fw_info" "$_fw_front" || die "无法保存防火墙记录"
       if [ "$_IPT_ADDED" = "1" ]; then
         if [ "$_fw_family" = "6" ]; then _FW_SAVE6=1; else _FW_SAVE4=1; fi
       fi
@@ -9017,7 +9060,7 @@ LOON_LINE=""
 SURGE_LINE=""
 _hy_mport_x=""
 # 名字在选完协议后已经问过了（NODE_NAME）
-printf '%s\n' "$NODE_NAME" > "$NODE_DIR/name"
+printf '%s\n' "$NODE_NAME" > "$NODE_DIR/name" || die "无法保存节点名称"
 NAME_ENC=$(_urlenc "$NODE_NAME")
 [ -n "$NAME_ENC" ] || NAME_ENC="xray-node"
 case "$PROTO" in
@@ -9117,6 +9160,8 @@ if [ "$NODE_KIND" = "timed" ]; then
     _hy_perms "$NODE_ID" xray-node
   fi
 fi
+# node.txt 是安装完成的标记。先在同一目录写好，再一次换上，失败时仍由 EXIT 清理。
+_node_tmp=$(mktemp "$NODE_DIR/.node.txt.XXXXXX") || die "无法创建节点资料临时文件"
 {
   printf "==============================================\n"
   if [ -n "$LINK_EXTRA" ]; then
@@ -9350,7 +9395,11 @@ fi
   fi
   printf "以后想看节点，直接输入: jiedian\n"
   printf "==============================================\n"
-} > "$NODE_DIR/node.txt"
+} > "$_node_tmp" && [ -s "$_node_tmp" ] && chmod 600 "$_node_tmp" &&
+  [ ! -d "$NODE_DIR/node.txt" ] && mv -f "$_node_tmp" "$NODE_DIR/node.txt" || {
+    rm -f "$_node_tmp"
+    die "无法保存节点资料，请检查磁盘空间和目录权限"
+  }
 trap - EXIT
 
 write_helper_cmds
