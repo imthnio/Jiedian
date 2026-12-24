@@ -162,6 +162,41 @@ _dl_snell_inner 6
             self.assertIn("SHA256 校验没通过", res_bad.stdout)
             self.assertFalse(dest.exists())
 
+            # 上游发了未内置校验值的新版本（如 6.0.1）：新装回退到已校验版本 6.0.0，升级模式跳过不报错
+            dl_log = root / "dl_urls"
+            unpinned_script = (
+                funcs
+                + f"""
+MACH=amd64
+FORCE_DL=0
+SNELL6_BIN="{dest}"
+_ensure_unzip() {{ :; }}
+pick_dldir() {{ mkdir -p "{root}/dl2" && printf '%s' "{root}/dl2"; }}
+_latest_snell_ver() {{ printf '6.0.1'; }}
+_snell_expect_sum() {{ [ "$1" = "6.0.0" ] && printf '{good_sha}'; }}
+_http_save() {{ echo "$1" >> "{dl_log}"; cp "{zpath}" "$2"; }}
+_pace_start() {{ :; }}
+_pace_stop() {{ :; }}
+drop_page_cache() {{ :; }}
+_dns64_off() {{ :; }}
+_no_ipv4_route() {{ return 1; }}
+mark_our_bin() {{ :; }}
+_dl_snell_inner 6
+"""
+            )
+            res_fb = run_sh(unpinned_script)
+            self.assertEqual(res_fb.returncode, 0, res_fb.stdout + res_fb.stderr)
+            self.assertIn("改用已校验版本 v6.0.0", res_fb.stdout)
+            self.assertIn("snell-server-v6.0.0-linux-amd64.zip", dl_log.read_text())
+            self.assertNotIn("6.0.1", dl_log.read_text())
+
+            dl_log.unlink()
+            res_upd = run_sh(unpinned_script.replace("FORCE_DL=0", "FORCE_DL=1"))
+            self.assertEqual(res_upd.returncode, 0, res_upd.stdout + res_upd.stderr)
+            self.assertIn("跳过升级，保留现有版本", res_upd.stdout)
+            self.assertFalse(dl_log.exists())
+            dest.unlink()
+
             # glibc 缺失时给出清晰的中文提示
             zbad = root / "bad.zip"
             with zipfile.ZipFile(zbad, "w") as zf:

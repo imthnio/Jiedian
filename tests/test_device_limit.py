@@ -285,6 +285,31 @@ class LimitBinTest(unittest.TestCase):
         res3 = self.run_limit("fw-ok", check=False)
         self.assertNotEqual(res3.returncode, 0)
 
+    def test_conntrack_fallback_counts_both_ipv4_and_ipv6_udp(self):
+        # 没有 /proc/net/nf_conntrack 时回退 conntrack -L：必须同时查询 IPv4 和 IPv6
+        self.node("1", "8443 udp 0 0 1 4\n8443 udp 0 0 1 6\n", limit=1, core="hysteria")
+        ct_log = self.root / "ct.log"
+        (self.bin / "conntrack").write_text(
+            f'#!/bin/sh\necho "$*" >> "{ct_log}"\n'
+            'case "$*" in\n'
+            '  *"-f ipv6"*)\n'
+            '    echo "udp 17 30 src=2001:db8:1:2::10 dst=2001:db8:9:9::1 sport=51000 dport=8443 src=2001:db8:9:9::1 dst=2001:db8:1:2::10 sport=8443 dport=51000 [ASSURED]"\n'
+            '    echo "udp 17 30 src=2001:db8:3:4::20 dst=2001:db8:9:9::1 sport=51001 dport=8443 src=2001:db8:9:9::1 dst=2001:db8:3:4::20 sport=8443 dport=51001 [ASSURED]"\n'
+            '    ;;\n'
+            '  *)\n'
+            '    echo "udp 17 30 src=198.51.100.7 dst=10.0.0.1 sport=50000 dport=8443 src=10.0.0.1 dst=198.51.100.7 sport=8443 dport=50000 [ASSURED]"\n'
+            '    ;;\n'
+            'esac\n'
+        )
+        (self.bin / "conntrack").chmod(0o755)
+        self.run_limit("tick")
+        self.assertIn("-L -f ipv6 -p udp", ct_log.read_text())
+        seen_all = set(self.online()) | set(self.banned())
+        self.assertIn("198.51.100.7", seen_all)
+        self.assertIn("2001:db8:1:2::/64", seen_all)
+        self.assertIn("2001:db8:3:4::/64", seen_all)
+        self.assertTrue((self.root / "nft.rules").exists())
+
 
 class LimitCleanupTest(unittest.TestCase):
     def test_every_delete_path_releases_devices(self):

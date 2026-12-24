@@ -162,6 +162,35 @@ class TsubasaProtocolTest(unittest.TestCase):
             self.assertIn('listen = "0.0.0.0:15300"', cfg.read_text())
             self.assertNotIn("2001:db8::1", nt.read_text())
 
+    def test_dl_tsubasa_rejects_armv7_before_network_and_bad_sha256(self):
+        dl_sec = between("# ---------- 下载 Tsubasa 内核（tsubasa-tun） ----------", "\n# ---------- 1. 必须是 root ----------")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            called = root / "net_called"
+            r_arm = run_sh(
+                'step() { :; }; info() { :; }; warn() { :; }; die() { echo "DIE $1"; exit 1; }\n'
+                f'MACH=armv7; FORCE_DL=1; TSUBASA_BIN="{root}/tsubasa-tun"\n'
+                + dl_sec + "\n"
+                + f'_latest_tsubasa_ver() {{ echo 1 > "{called}"; echo "1.0.0"; }}\n_dl_tsubasa_inner\n'
+            )
+            self.assertNotEqual(r_arm.returncode, 0)
+            self.assertIn("不支持当前架构", r_arm.stdout)
+            self.assertFalse(called.exists(), "should reject unsupported arch before querying network")
+
+            r_bad = run_sh(
+                'step() { :; }; info() { :; }; warn() { :; }; die() { echo "DIE $1"; exit 1; }\n'
+                f'MACH=amd64; FORCE_DL=1; TSUBASA_BIN="{root}/tsubasa-tun"\n'
+                'recover_disk_space() { :; }; _disk_free_mb() { echo 100; }\n'
+                f'pick_dldir() {{ mkdir -p "{root}/dl" && echo "{root}/dl"; }}\n'
+                'gh_api_dl() { echo bad > "$3"; return 0; }\n'
+                '_verify_dl() { return 1; }\n'
+                + dl_sec + "\n"
+                '_latest_tsubasa_ver() { echo "1.0.0"; }\n_dl_tsubasa_inner\n'
+            )
+            self.assertNotEqual(r_bad.returncode, 0)
+            self.assertIn("校验没通过", r_bad.stdout)
+            self.assertFalse((root / "tsubasa-tun").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

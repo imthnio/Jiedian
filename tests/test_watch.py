@@ -44,6 +44,7 @@ exit 0
 IPT_MOCK = r'''#!/bin/sh
 name=$(basename "$0")
 printf '%s %s\n' "$name" "$*" >> "$MOCK_LOG"
+[ "$1" = "-w" ] && shift
 op=$1; shift
 key=$(printf '%s' "$*" | tr ' /' '__')
 case "$op" in
@@ -281,7 +282,7 @@ class AcmeTest(WatchTestBase):
         return d
 
     def deletes(self):
-        return [line for line in self.logged() if line.startswith("iptables -D")]
+        return [line for line in self.logged() if line.startswith(("iptables -w -D", "iptables -D"))]
 
     def test_fresh_cert_closes_once(self):
         d = self.acme_node()
@@ -306,7 +307,7 @@ class AcmeTest(WatchTestBase):
         # 已经开着：不重复加
         self.clear_log()
         self.run_watch("tick", "--now")
-        self.assertFalse(any(line.startswith("iptables -I") for line in self.logged()))
+        self.assertFalse(any(line.startswith(("iptables -w -I", "iptables -I")) for line in self.logged()))
 
     def test_no_cert_yet_keeps_open(self):
         d = self.acme_node(cert=False)
@@ -359,8 +360,33 @@ class AcmeTest(WatchTestBase):
         log = self.logged()
         self.assertIn("ufw delete allow 443/udp", log)
         self.assertIn("firewall-cmd --permanent --remove-port=443/udp", log)
-        self.assertIn("ip6tables -D INPUT -p tcp --dport 8443 -j ACCEPT", log)
+        self.assertIn("ip6tables -w -D INPUT -p tcp --dport 8443 -j ACCEPT", log)
         self.assertFalse(any(line.startswith("iptables ") for line in log))
+
+    def test_acme_state_not_flipped_when_iptables_fails(self):
+        d = self.acme_node()
+        (self.root / "openssl_ok").write_text("")
+        # 模拟 iptables -D 失败（如锁冲突）：fw_acme.state 必须保持 open
+        (self.root / "mock" / "iptables").write_text(
+            '#!/bin/sh\n'
+            'printf "iptables %s\\n" "$*" >> "$MOCK_LOG"\n'
+            '[ "$1" = "-w" ] && shift\n'
+            '[ "$1" = "-C" ] && exit 0\n'
+            'exit 4\n'
+        )
+        (self.root / "mock" / "iptables").chmod(0o755)
+        self.run_watch("acme-close", "5", check=False)
+        self.assertEqual((d / "fw_acme.state").read_text().strip(), "open")
+        # 模拟 iptables -I 失败：fw_acme.state 必须保持 closed
+        (d / "fw_acme.state").write_text("closed\n")
+        (self.root / "mock" / "iptables").write_text(
+            '#!/bin/sh\n'
+            'printf "iptables %s\\n" "$*" >> "$MOCK_LOG"\n'
+            'exit 4\n'
+        )
+        (self.root / "mock" / "iptables").chmod(0o755)
+        self.run_watch("acme-open", "5", check=False)
+        self.assertEqual((d / "fw_acme.state").read_text().strip(), "closed")
 
 
 class PartialNodeAcmeTest(unittest.TestCase):
@@ -395,6 +421,14 @@ class PartialNodeAcmeTest(unittest.TestCase):
             subprocess.run(["sh", "-c", stubs + funcs + "\n_reap_partial_nodes"], env=env, check=True, timeout=30)
             self.assertFalse(node.exists())
             self.assertEqual(log.read_text().splitlines(), [f"undo {node}/fw_acme", f"undo {node}/fw_info"])
+            # 存在 acme_sh 时，清理半截节点也会调用 acme-forget
+            node2 = root / "nodes" / "8"
+            node2.mkdir(parents=True)
+            (node2 / "acme_sh").write_text("example.com\n")
+            log.write_text("")
+            subprocess.run(["sh", "-c", stubs + funcs + "\n_reap_partial_nodes"], env=env, check=True, timeout=30)
+            self.assertFalse(node2.exists())
+            self.assertIn("acme-forget 8", log.read_text().splitlines())
 
 
 class InstallerWiringTest(unittest.TestCase):

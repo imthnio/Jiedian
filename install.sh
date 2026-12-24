@@ -254,7 +254,13 @@ gen_uuid() {
 # base64 是把任意内容变成只含字母数字的一串字符的编码方式（不是加密）。
 # VMess 和 Shadowsocks 的分享链接规定要这样编码，客户端导入时会自动解开。
 b64url() { # 标准输入 -> base64url（去换行、去 =）
-  base64 2>/dev/null | tr -d '\r\n' | tr '+/' '-_' | tr -d '='
+  if command -v base64 >/dev/null 2>&1; then
+    base64 2>/dev/null | tr -d '\r\n' | tr '+/' '-_' | tr -d '='
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl base64 -A 2>/dev/null | tr -d '\r\n' | tr '+/' '-_' | tr -d '='
+  else
+    return 1
+  fi
 }
 
 # 找出这台服务器的公网 IP，写进分享链接里。
@@ -300,15 +306,23 @@ get_ip() { # get_ip 4|6 -> 打印客户端要连接的地址，失败返回非�
     _urls="https://ifconfig.me https://api.ipify.org https://ipv4.icanhazip.com http://api.ipify.org http://ipv4.icanhazip.com"
   fi
   # busybox wget 不认 -4/-6，带上就直接报错；有的精简系统 wget 也不支持 https。
-  # 所以 wget 带参数失败后再不带参数试一次，最后再试 http 的检测地址。
+  # GNU wget 默认重试 20 次，需要加 -t 2 限次且无需无参数重复请求；busybox wget 带参数失败后再不带参数试一次。
   # 这几个检测地址大多只有一种 IP 版本，返回的结果下面还会按版本检查。
+  _wg_gnu=0
+  if ! command -v curl >/dev/null 2>&1 && command -v wget >/dev/null 2>&1; then
+    wget -V 2>&1 | grep -q "GNU Wget" && _wg_gnu=1
+  fi
   for _u in $_urls; do
     _ip=""
     if command -v curl >/dev/null 2>&1; then
       _ip=$(curl -fsSL --max-time 10 $_f "$_u" 2>/dev/null | tr -d ' \r\n')
     elif command -v wget >/dev/null 2>&1; then
-      _ip=$(wget -qO- -T 10 $_f "$_u" 2>/dev/null | tr -d ' \r\n')
-      [ -n "$_ip" ] || _ip=$(wget -qO- -T 10 "$_u" 2>/dev/null | tr -d ' \r\n')
+      if [ "$_wg_gnu" = "1" ]; then
+        _ip=$(wget -qO- -T 10 -t 2 $_f "$_u" 2>/dev/null | tr -d ' \r\n')
+      else
+        _ip=$(wget -qO- -T 10 $_f "$_u" 2>/dev/null | tr -d ' \r\n')
+        [ -n "$_ip" ] || _ip=$(wget -qO- -T 10 "$_u" 2>/dev/null | tr -d ' \r\n')
+      fi
     elif command -v busybox >/dev/null 2>&1 && busybox --list 2>/dev/null | grep -qx wget; then
       _ip=$(busybox wget -qO- -T 10 "$_u" 2>/dev/null | tr -d ' \r\n')
     fi
@@ -408,7 +422,17 @@ gh_api_dl() {
   _gh_repo="$1"; _gh_asset="$2"; _gh_out="$3"
   _gh_rel=$(_http_body "https://api.github.com/repos/${_gh_repo}/releases/latest" 2>/dev/null) || return 1
   [ -n "$_gh_rel" ] || return 1
-  _gh_aid=$(printf "%s\n" "$_gh_rel" | grep -B10 -F "\"name\": \"${_gh_asset}\"" | grep '"id"' | tail -1 | grep -o '[0-9][0-9]*' | head -1)
+  _gh_aid=$(printf "%s\n" "$_gh_rel" | tr ',{}' '\n\n\n' | awk -v a="${_gh_asset}" '
+    /"id"[[:space:]]*:/ {
+      v = $0; sub(/.*"id"[[:space:]]*:[[:space:]]*/, "", v); sub(/[^0-9].*/, "", v)
+      if (v ~ /^[0-9]+$/) id = v
+      next
+    }
+    /"name"[[:space:]]*:/ {
+      n = $0; sub(/.*"name"[[:space:]]*:[[:space:]]*"/, "", n); sub(/".*/, "", n)
+      if (n == a && id != "") { print id; exit }
+    }
+  ')
   [ -n "$_gh_aid" ] || return 1
   _http_save "https://api.github.com/repos/${_gh_repo}/releases/assets/${_gh_aid}" "$_gh_out" "Accept: application/octet-stream"
 }
@@ -590,7 +614,9 @@ _dns64_on() {
   if [ -e /etc/resolv.conf.xray-node-bak ] || [ -L /etc/resolv.conf.xray-node-bak ]; then
     return 1
   fi
-  if [ -e /etc/resolv.conf ] || [ -L /etc/resolv.conf ]; then
+  if [ -L /etc/resolv.conf ]; then
+    mv -f /etc/resolv.conf /etc/resolv.conf.xray-node-bak 2>/dev/null || return 1
+  elif [ -e /etc/resolv.conf ]; then
     mv -f /etc/resolv.conf /etc/resolv.conf.xray-node-bak 2>/dev/null ||
       cp -P /etc/resolv.conf /etc/resolv.conf.xray-node-bak 2>/dev/null || return 1
   else
@@ -608,16 +634,22 @@ _dns64_on() {
 
 _dns64_off() {
   [ "$_DNS64_ON" = "1" ] || return 0
+  _d64_ok=1
   if [ -e /etc/resolv.conf.xray-node-bak ] || [ -L /etc/resolv.conf.xray-node-bak ]; then
     if rm -f /etc/resolv.conf 2>/dev/null && mv -f /etc/resolv.conf.xray-node-bak /etc/resolv.conf 2>/dev/null; then
       :
+    elif [ ! -L /etc/resolv.conf.xray-node-bak ] && { cat /etc/resolv.conf.xray-node-bak > /etc/resolv.conf; } 2>/dev/null; then
+      chmod 644 /etc/resolv.conf 2>/dev/null || true
+      rm -f /etc/resolv.conf.xray-node-bak 2>/dev/null || true
     else
-      { cat /etc/resolv.conf.xray-node-bak > /etc/resolv.conf; } 2>/dev/null &&
-        chmod 644 /etc/resolv.conf 2>/dev/null &&
-        rm -f /etc/resolv.conf.xray-node-bak
+      _d64_ok=0
     fi
   elif [ -e /etc/resolv.conf.xray-node-bak.none ]; then
-    rm -f /etc/resolv.conf /etc/resolv.conf.xray-node-bak.none
+    rm -f /etc/resolv.conf /etc/resolv.conf.xray-node-bak.none 2>/dev/null || _d64_ok=0
+  fi
+  if [ "$_d64_ok" != "1" ]; then
+    warn "临时 DNS64 还原失败，备份仍保留在 /etc/resolv.conf.xray-node-bak，请手动检查 /etc/resolv.conf"
+    return 1
   fi
   _DNS64_ON=0
   # 换回 DNS 后，Ctrl+C 恢复成“直接退出”。正在装节点时，退出会顺带清理装了一半的节点。
@@ -952,6 +984,7 @@ wait_for_port() {
 # 小内存机器不装 iptables-persistent。开机只恢复本脚本添加的端口规则，
 # 不回放整张 iptables 快照，以免清掉安装后其他程序或用户添加的规则。
 _save_fw_light() {
+  [ -d /usr/local/bin ] || { mkdir -p /usr/local/bin && chmod 755 /usr/local/bin; } || return 1
   cat > /usr/local/bin/xray-node-fw-restore <<'FWEOF' || return 1
 #!/bin/sh
 PATH="${PATH:+$PATH:}/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
@@ -1098,7 +1131,7 @@ _fw_allow() {
   if [ "$_fa_family" = "6" ]; then _IPT_BIN=ip6tables; else _IPT_BIN=iptables; fi
   if [ "$_fa_front" = "1" ]; then
     if command -v ufw >/dev/null 2>&1; then
-      if ufw status 2>/dev/null | grep -qE "^${_fa_port}/${_fa_proto}[[:space:]]"; then
+      if ufw status 2>/dev/null | grep -qE "^${_fa_port}/${_fa_proto}[[:space:]].*ALLOW"; then
         :
       elif ufw allow "$_fa_port"/"$_fa_proto" >/dev/null 2>&1; then
         _UFW_ADDED=1
@@ -1289,6 +1322,10 @@ _resolve_host() { # _resolve_host <域名> <4|6> -> 打印解析出的一个 IP�
 
 _geo_cc() { # _geo_cc <公网 IP> <4|6> -> 两位国家代码
   _gc_ip="$1"; _gc_f="-$2"
+  _gc_wg_gnu=0
+  if ! command -v curl >/dev/null 2>&1 && command -v wget >/dev/null 2>&1; then
+    wget -V 2>&1 | grep -q "GNU Wget" && _gc_wg_gnu=1
+  fi
   for _gc_u in "https://ipinfo.io/${_gc_ip}/country" "https://api.ip.sb/geoip/${_gc_ip}" \
                "https://ipwho.is/${_gc_ip}" "http://ip-api.com/line/${_gc_ip}?fields=countryCode" \
                "https://v6.ipinfo.io/${_gc_ip}/country"; do
@@ -1296,7 +1333,11 @@ _geo_cc() { # _geo_cc <公网 IP> <4|6> -> 两位国家代码
     if command -v curl >/dev/null 2>&1; then
       _gc_out=$(curl -fsSL --max-time 6 --connect-timeout 4 "$_gc_f" -A "curl/8" "$_gc_u" 2>/dev/null)
     elif command -v wget >/dev/null 2>&1; then
-      _gc_out=$(wget -qO- -T 6 "$_gc_u" 2>/dev/null)
+      if [ "$_gc_wg_gnu" = "1" ]; then
+        _gc_out=$(wget -qO- -T 6 -t 1 "$_gc_u" 2>/dev/null)
+      else
+        _gc_out=$(wget -qO- -T 6 "$_gc_u" 2>/dev/null)
+      fi
     elif command -v busybox >/dev/null 2>&1 && busybox --list 2>/dev/null | grep -qx wget; then
       _gc_out=$(busybox wget -qO- -T 6 "$_gc_u" 2>/dev/null)
     fi
@@ -1446,24 +1487,45 @@ _hop_explain() {
   [ -n "$1" ] && warn "系统原话：$(printf '%s' "$1" | cut -c1-300)"
 }
 
-# 保证有 nft 或 iptables 其中一个。都没有时先装 nftables（很小），装不上再装 iptables。
-_hop_ensure_tool() {
+# 保证有 nft 或对应地址族的 iptables/ip6tables。都没有时先装 nftables（很小），装不上再装 iptables/ip6tables。
+_hop_tool_ok() { # _hop_tool_ok [4|6|46]
   command -v nft >/dev/null 2>&1 && return 0
-  command -v iptables >/dev/null 2>&1 && return 0
+  case "${1:-4}" in
+    46) command -v iptables >/dev/null 2>&1 && command -v ip6tables >/dev/null 2>&1 ;;
+    6)  command -v ip6tables >/dev/null 2>&1 ;;
+    *)  command -v iptables >/dev/null 2>&1 ;;
+  esac
+}
+
+_hop_ensure_tool() { # _hop_ensure_tool [4|6|46]
+  _het_fam="${1:-4}"
+  _hop_tool_ok "$_het_fam" && return 0
   _have_pkgman || return 1
   _pkg_add "正在安装 nftables（端口跳跃要用它做转发）" nftables
   hash -r 2>/dev/null || true
-  command -v nft >/dev/null 2>&1 && return 0
-  _pkg_add "nftables 没装上，改装 iptables" iptables
+  _hop_tool_ok "$_het_fam" && return 0
+  case "$_het_fam" in
+    6)
+      _pkg_add "nftables 没装上，改装 ip6tables" ip6tables || _pkg_add "改装 iptables" iptables
+      ;;
+    46)
+      _pkg_add "nftables 没装上，改装 iptables" iptables
+      hash -r 2>/dev/null || true
+      command -v ip6tables >/dev/null 2>&1 || _pkg_add "正在安装 ip6tables" ip6tables
+      ;;
+    *)
+      _pkg_add "nftables 没装上，改装 iptables" iptables
+      ;;
+  esac
   hash -r 2>/dev/null || true
-  command -v nft >/dev/null 2>&1 || command -v iptables >/dev/null 2>&1
+  _hop_tool_ok "$_het_fam"
 }
 
 # 正式问端口之前先试一次：建一张临时转发表，马上删掉。做不了就不浪费你的时间去填端口。
 _hy_hop_probe() { # _hy_hop_probe <4|6|46>
   install_hop_bin || { warn "端口跳跃小程序没写进去"; return 1; }
-  if ! _hop_ensure_tool; then
-    _hop_explain "没有 nft，也没有 iptables，而且装不上"
+  if ! _hop_ensure_tool "$1"; then
+    _hop_explain "没有 nft，也没有对应地址族的 iptables/ip6tables，而且装不上"
     return 1
   fi
   _hp_err=$(XRAY_HOP_PROBE_FAMILY="$1" /usr/local/bin/xray-node-hop probe 2>&1 >/dev/null)
@@ -2229,7 +2291,7 @@ _fw_save() { # iptables 改了要存盘，重启后才一致
 
 _fw_undo() {
   [ -f "$1" ] || return 0
-  _u4=0; _u6=0
+  _u4=0; _u6=0; _fwu_fwl=0; _fwu_fail=0
   while read -r _fp _fpr _fu _ff _fi _ffam; do
     case "$_fp" in ''|*[!0-9]*) continue ;; esac
     case "$_fpr" in tcp|udp) ;; *) continue ;; esac
@@ -2237,44 +2299,63 @@ _fw_undo() {
       ufw delete allow "$_fp/$_fpr" >/dev/null 2>&1 || true
     fi
     if [ "$_ff" = "1" ] && command -v firewall-cmd >/dev/null 2>&1; then
-      firewall-cmd --permanent --remove-port="$_fp/$_fpr" >/dev/null 2>&1 || true
-      firewall-cmd --reload >/dev/null 2>&1 || true
+      firewall-cmd --permanent --remove-port="$_fp/$_fpr" >/dev/null 2>&1 && _fwu_fwl=1 || true
     fi
     if [ "$_fi" = "1" ]; then
       if [ "$_ffam" = "6" ]; then _fb=ip6tables; _u6=1; else _fb=iptables; _u4=1; fi
-      command -v "$_fb" >/dev/null 2>&1 && "$_fb" -D INPUT -p "$_fpr" --dport "$_fp" -j ACCEPT >/dev/null 2>&1
+      if command -v "$_fb" >/dev/null 2>&1; then
+        if "$_fb" -w -C INPUT -p "$_fpr" --dport "$_fp" -j ACCEPT >/dev/null 2>&1 \
+          || "$_fb" -C INPUT -p "$_fpr" --dport "$_fp" -j ACCEPT >/dev/null 2>&1; then
+          "$_fb" -w -D INPUT -p "$_fpr" --dport "$_fp" -j ACCEPT >/dev/null 2>&1 \
+            || "$_fb" -D INPUT -p "$_fpr" --dport "$_fp" -j ACCEPT >/dev/null 2>&1 \
+            || _fwu_fail=1
+        fi
+      fi
     fi
   done < "$1"
+  [ "$_fwu_fwl" = "1" ] && { firewall-cmd --reload >/dev/null 2>&1 || _fwu_fail=1; }
   [ "$_u4" = "1" ] && _fw_save 4
   [ "$_u6" = "1" ] && _fw_save 6
-  return 0
+  return "$_fwu_fail"
 }
 
 _fw_redo() { # 已经放行的不重复加
   [ -f "$1" ] || return 0
-  _r4=0; _r6=0
+  _r4=0; _r6=0; _fwr_fwl=0; _fwr_fail=0
   while read -r _fp _fpr _fu _ff _fi _ffam; do
     case "$_fp" in ''|*[!0-9]*) continue ;; esac
     case "$_fpr" in tcp|udp) ;; *) continue ;; esac
     if [ "$_fu" = "1" ] && command -v ufw >/dev/null 2>&1; then
-      ufw status 2>/dev/null | grep -qE "^${_fp}/${_fpr}[[:space:]]" || ufw allow "$_fp/$_fpr" >/dev/null 2>&1
+      ufw status 2>/dev/null | grep -qE "^${_fp}/${_fpr}[[:space:]].*ALLOW" || ufw allow "$_fp/$_fpr" >/dev/null 2>&1 || _fwr_fail=1
     fi
     if [ "$_ff" = "1" ] && command -v firewall-cmd >/dev/null 2>&1; then
       if ! firewall-cmd --query-port="$_fp/$_fpr" >/dev/null 2>&1; then
-        firewall-cmd --permanent --add-port="$_fp/$_fpr" >/dev/null 2>&1 && firewall-cmd --reload >/dev/null 2>&1
+        if firewall-cmd --permanent --add-port="$_fp/$_fpr" >/dev/null 2>&1; then
+          _fwr_fwl=1
+        else
+          _fwr_fail=1
+        fi
       fi
     fi
     if [ "$_fi" = "1" ]; then
       if [ "$_ffam" = "6" ]; then _fb=ip6tables; else _fb=iptables; fi
-      if command -v "$_fb" >/dev/null 2>&1 && ! "$_fb" -C INPUT -p "$_fpr" --dport "$_fp" -j ACCEPT >/dev/null 2>&1; then
-        "$_fb" -I INPUT -p "$_fpr" --dport "$_fp" -j ACCEPT >/dev/null 2>&1
-        if [ "$_ffam" = "6" ]; then _r6=1; else _r4=1; fi
+      if command -v "$_fb" >/dev/null 2>&1; then
+        if ! { "$_fb" -w -C INPUT -p "$_fpr" --dport "$_fp" -j ACCEPT >/dev/null 2>&1 \
+          || "$_fb" -C INPUT -p "$_fpr" --dport "$_fp" -j ACCEPT >/dev/null 2>&1; }; then
+          if "$_fb" -w -I INPUT -p "$_fpr" --dport "$_fp" -j ACCEPT >/dev/null 2>&1 \
+            || "$_fb" -I INPUT -p "$_fpr" --dport "$_fp" -j ACCEPT >/dev/null 2>&1; then
+            if [ "$_ffam" = "6" ]; then _r6=1; else _r4=1; fi
+          else
+            _fwr_fail=1
+          fi
+        fi
       fi
     fi
   done < "$1"
+  [ "$_fwr_fwl" = "1" ] && { firewall-cmd --reload >/dev/null 2>&1 || _fwr_fail=1; }
   [ "$_r4" = "1" ] && _fw_save 4
   [ "$_r6" = "1" ] && _fw_save 6
-  return 0
+  return "$_fwr_fail"
 }
 
 # ---- 证书续期端口 ----
@@ -2282,7 +2363,7 @@ _fw_redo() { # 已经放行的不重复加
 _acme_open() {
   _ao="$NODES_DIR/$1"
   [ -f "$_ao/fw_acme" ] || return 0
-  _fw_redo "$_ao/fw_acme"
+  _fw_redo "$_ao/fw_acme" || return 1
   echo open > "$_ao/fw_acme.state"
 }
 
@@ -2291,7 +2372,7 @@ _acme_close() {
   [ -f "$_ac/fw_acme" ] || return 0
   # 已经关着就不再删：免得把你后来自己加的同样规则删掉
   [ "$(cat "$_ac/fw_acme.state" 2>/dev/null)" = "closed" ] && return 0
-  _fw_undo "$_ac/fw_acme"
+  _fw_undo "$_ac/fw_acme" || return 1
   echo closed > "$_ac/fw_acme.state"
 }
 
@@ -2977,10 +3058,8 @@ _ipv6_strip_links() {
       /^IPv6 链接/ { next }
       /^IPv6 地址:/ { next }
       /^IPv6 端口:/ { next }
-      /^hysteria2:\/\/.*@\[/ { next }
-      /^snell:\/\/.*@\[/ { next }
-      /^tsubasa:\/\/.*@\[/ { next }
-      / = (Hysteria2|Snell|snell),/ {
+      /^(vless|trojan|ss|anytls|hysteria2|tuic|snell|socks5|tsubasa):\/\/.*@\[/ { next }
+      / = (VLESS|Trojan|VMess|Shadowsocks|AnyTLS|Hysteria2|Snell|snell|SOCKS5),/ {
         n = split($0, a, ",")
         if (n >= 2 && a[2] ~ /:/) next
       }
@@ -3195,6 +3274,7 @@ _del_fw() {
   [ -f "$1" ] || return 0
   _fipt_v4=0
   _fipt_v6=0
+  _ffwl_dirty=0
   while read -r _fport _fproto _fufw _ffwl _fipt _ffamily; do
     [ -n "$_fport" ] && [ -n "$_fproto" ] || continue
     _oldfmt=0
@@ -3203,8 +3283,7 @@ _del_fw() {
       ufw delete allow "$_fport"/"$_fproto" >/dev/null 2>&1 || true
     fi
     if [ "$_ffwl" = "1" ] && command -v firewall-cmd >/dev/null 2>&1; then
-      firewall-cmd --permanent --remove-port="$_fport"/"$_fproto" >/dev/null 2>&1 || true
-      firewall-cmd --reload >/dev/null 2>&1 || true
+      firewall-cmd --permanent --remove-port="$_fport"/"$_fproto" >/dev/null 2>&1 && _ffwl_dirty=1 || true
     fi
     if [ "$_ffamily" = "6" ]; then _fipbin=ip6tables; else _fipbin=iptables; fi
     if [ "$_fipt" = "1" ] && command -v "$_fipbin" >/dev/null 2>&1; then
@@ -3221,6 +3300,7 @@ _del_fw() {
       fi
     fi
   done < "$1"
+  [ "$_ffwl_dirty" = "1" ] && { firewall-cmd --reload >/dev/null 2>&1 || true; }
   [ "$_fipt_v4" = "1" ] && _fw_save 4
   [ "$_fipt_v6" = "1" ] && _fw_save 6
 }
@@ -3661,7 +3741,7 @@ _ports() { # _ports <节点编号>：每行“端口 协议”，就是客户端
 
 _udp_ok() {
   [ -r "$PROC_NET/nf_conntrack" ] && return 0
-  command -v conntrack >/dev/null 2>&1 && conntrack -L -p udp >/dev/null 2>&1
+  command -v conntrack >/dev/null 2>&1 && { conntrack -L -p udp >/dev/null 2>&1 || conntrack -L -f ipv6 -p udp >/dev/null 2>&1; }
 }
 
 _fw_ok_probe() { # 试建并立刻删掉一张临时表/链，确认这台机器有权限写入拦人规则（不动现用规则）
@@ -3700,7 +3780,7 @@ _seen() { # _seen <端口文件>：每行一台正连着的设备（IPv4 地址�
       if [ -r "$PROC_NET/nf_conntrack" ]; then
         sed 's/^/U /' "$PROC_NET/nf_conntrack"
       elif command -v conntrack >/dev/null 2>&1; then
-        conntrack -L -p udp 2>/dev/null | sed 's/^/U /'
+        { conntrack -L -p udp 2>/dev/null; conntrack -L -f ipv6 -p udp 2>/dev/null; } | sed 's/^/U /'
       fi
     fi
   } | awk -v ports="$(tr '\n' ' ' < "$1")" '
@@ -4050,9 +4130,21 @@ _disarm() {
     rm -f "$INITD/xray-node-limit"
   fi
   rm -f "$CRON_DIR/xray-node-limit"
-  if _loop_alive; then kill "$(tr -d ' \r\n' < "$PIDF")" >/dev/null 2>&1 || true; fi
+  if _loop_alive; then
+    _dpid=$(tr -d ' \r\n' < "$PIDF")
+    kill "$_dpid" >/dev/null 2>&1 || true
+    _dw=0
+    while kill -0 "$_dpid" 2>/dev/null && [ "$_dw" -lt 3 ]; do
+      sleep 1
+      _dw=$((_dw + 1))
+    done
+  fi
   rm -f "$PIDF"
-  _fw_clear
+  if [ -d "$STATE_DIR" ]; then
+    ( _lock; _fw_clear )
+  else
+    _fw_clear
+  fi
   rm -rf "$STATE_DIR"
 }
 
@@ -4411,6 +4503,7 @@ _del_fw_rules() {
   [ -f "$1" ] || return 0
   _fipt_v4=0
   _fipt_v6=0
+  _ffwl_dirty=0
   while read -r _fport _fproto _fufw _ffwl _fipt _ffamily; do
     [ -n "$_fport" ] && [ -n "$_fproto" ] || continue
     # 老版本 fw_info 只有"端口 协议"两列：按老行为尽量清干净
@@ -4420,8 +4513,7 @@ _del_fw_rules() {
       ufw delete allow "$_fport"/"$_fproto" >/dev/null 2>&1
     fi
     if [ "$_ffwl" = "1" ] && command -v firewall-cmd >/dev/null 2>&1; then
-      firewall-cmd --permanent --remove-port="$_fport"/"$_fproto" >/dev/null 2>&1
-      firewall-cmd --reload >/dev/null 2>&1
+      firewall-cmd --permanent --remove-port="$_fport"/"$_fproto" >/dev/null 2>&1 && _ffwl_dirty=1 || true
     fi
     if [ "$_ffamily" = "6" ]; then _fipbin=ip6tables; else _fipbin=iptables; fi
     if [ "$_fipt" = "1" ] && command -v "$_fipbin" >/dev/null 2>&1; then
@@ -4443,6 +4535,7 @@ _del_fw_rules() {
       echo "已撤销端口 $_fport/$_fproto 的防火墙放行"
     fi
   done < "$1"
+  [ "$_ffwl_dirty" = "1" ] && { firewall-cmd --reload >/dev/null 2>&1 || true; }
   # iptables 删了规则也要存盘，不然重启后删掉的规则又回来了。两种地址分开存。
   [ "$_fipt_v4" = "1" ] && _fw_save 4
   [ "$_fipt_v6" = "1" ] && _fw_save 6
@@ -5044,7 +5137,7 @@ RCEOF
     # WireGuard 落地：装了 wg-luodi 时先让它改好配置（没装就跳过）
     [ -x /usr/local/bin/wg-luodi ] && /usr/local/bin/wg-luodi hook "$_si_id" >/dev/null 2>&1 || true
     /usr/local/bin/xray-node-route up "$_si_id" >/dev/null 2>&1 || true
-    pkill -f "$_si_cfg" >/dev/null 2>&1
+    pkill -f "$_si_cfg" >/dev/null 2>&1 && sleep 1
     # 子 shell 隔离环境变量，避免 _hy_export_env 的 GOMEMLIMIT 泄漏给后续其它内核
     (
       if [ "$_si_core" = "hysteria" ]; then
@@ -5077,6 +5170,7 @@ _svc_restart() { # _svc_restart <节点id>：重写服务模板后再重启（�
 _hy_local_ipv4() { # 打印本机第一个全局 IPv4；没有就失败。内网地址也算，用来判断要不要双栈监听。
   command -v ip >/dev/null 2>&1 || return 1
   _hip=$(ip -4 -o addr show scope global 2>/dev/null | awk '
+    { ifn = $2; sub(/@.*/, "", ifn); if (ifn == "wg-luodi" || ifn ~ /^tsub[0-9]+$/) next }
     { split($4, a, "/"); if (a[1] != "") { print a[1]; exit } }
   ')
   [ -n "$_hip" ] || return 1
@@ -5086,6 +5180,7 @@ _hy_local_ipv4() { # 打印本机第一个全局 IPv4；没有就失败。内网
 _hy_local_ipv6() { # 打印本机第一个公网 IPv6。临时地址和内网地址（fc/fd）不要，客户端连不上。
   command -v ip >/dev/null 2>&1 || return 1
   _hip6=$(ip -6 -o addr show scope global 2>/dev/null | awk '
+    { ifn = $2; sub(/@.*/, "", ifn); if (ifn == "wg-luodi" || ifn ~ /^tsub[0-9]+$/) next }
     / temporary/ || / deprecated/ { next }
     {
       split($4, a, "/")
@@ -5109,7 +5204,7 @@ _v6_listen_ok() {
   [ -r /proc/net/if_inet6 ] || return 1
   [ "$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null)" = "1" ] && return 1
   [ "$(cat /proc/sys/net/ipv6/bindv6only 2>/dev/null)" = "1" ] && return 1
-  awk '$4 == "00" && $6 != "lo" && $6 != "wg-luodi" { f = 1 } END { exit !f }' /proc/net/if_inet6 2>/dev/null
+  awk '$4 == "00" && $6 != "lo" && $6 != "wg-luodi" && $6 !~ /^tsub[0-9]+$/ { f = 1 } END { exit !f }' /proc/net/if_inet6 2>/dev/null
 }
 
 # 这个端口现在有没有程序在 IPv6 上听（双栈 [::] 也算）：直接读内核套接字表，busybox 也能用。
@@ -5557,8 +5652,18 @@ _hy_acmesh_issue() {
   if command -v openssl >/dev/null 2>&1; then
     openssl x509 -checkend 86400 -noout -in "$_ai_src/fullchain.cer" >/dev/null 2>&1 || return 1
   fi
-  cat "$_ai_src/${HY2_DOMAIN}.key" > "$NODE_DIR/key.pem" && cat "$_ai_src/fullchain.cer" > "$NODE_DIR/cert.pem" || return 1
-  chmod 600 "$NODE_DIR/key.pem" "$NODE_DIR/cert.pem" 2>/dev/null
+  rm -f "$NODE_DIR/key.pem.acme" "$NODE_DIR/cert.pem.acme"
+  if ! { cat "$_ai_src/${HY2_DOMAIN}.key" > "$NODE_DIR/key.pem.acme" \
+    && cat "$_ai_src/fullchain.cer" > "$NODE_DIR/cert.pem.acme" \
+    && chmod 600 "$NODE_DIR/key.pem.acme" "$NODE_DIR/cert.pem.acme"; }; then
+    rm -f "$NODE_DIR/key.pem.acme" "$NODE_DIR/cert.pem.acme"
+    return 1
+  fi
+  if ! { mv -f "$NODE_DIR/key.pem.acme" "$NODE_DIR/key.pem" \
+    && mv -f "$NODE_DIR/cert.pem.acme" "$NODE_DIR/cert.pem"; }; then
+    rm -f "$NODE_DIR/key.pem.acme" "$NODE_DIR/cert.pem.acme"
+    return 1
+  fi
   echo "$HY2_DOMAIN" > "$NODE_DIR/acme_sh"
   # 公钥指纹（公钥的 SHA256，大写十六进制）：Loon 的「公钥锁定」填它，续期不换私钥就一直不变
   HY2_PUBPIN=""
@@ -5607,7 +5712,7 @@ obfs:
     # 有正规证书时，同一个端口的 TCP 也开一个 HTTPS 网站：真网站都是 TCP 和 UDP 一起开的。
     if [ -n "$HY2_DOMAIN" ] && [ "$HY_TCP_MASQ" = "1" ]; then
       _hy_masq="${_hy_masq}
-  listenHTTPS: \":$PORT\""
+  listenHTTPS: \"${HY_LISTEN:-:$PORT}\""
     fi
   fi
   if [ -n "$HY2_BW_DOWN" ] || [ -n "$HY2_BW_UP" ]; then
@@ -5673,11 +5778,15 @@ _hy_listen_for() { # _hy_listen_for <端口> <4|6> <非空=两种都听>
 
 _hy_set_listen() { # _hy_set_listen <config.yaml> <listen值>
   _hs_tmp="$1.tmp"
-  awk -v listen="$2" '
+  if ! { awk -v listen="$2" '
     /^listen:/ { print "listen: \"" listen "\""; found = 1; next }
+    /^[[:space:]]+listenHTTPS:/ { sub(/listenHTTPS:.*/, "listenHTTPS: \"" listen "\""); print; next }
     { print }
     END { if (!found) exit 1 }
-  ' "$1" > "$_hs_tmp" && mv -f "$_hs_tmp" "$1" || return 1
+  ' "$1" > "$_hs_tmp" && mv -f "$_hs_tmp" "$1"; }; then
+    rm -f "$_hs_tmp"
+    return 1
+  fi
   chmod 600 "$1" 2>/dev/null
   return 0
 }
@@ -6403,7 +6512,9 @@ _node_port() { # _node_port <节点id> -> "端口 协议"（从该节点的 fw_i
 
 # fw_info 的双栈记录会重复，按实际端口和协议各检查一次。跳跃端口不在这里。
 _wait_node_ports() {
-  _wn_file="${XRAY_NODES_DIR:-/etc/xray-node/nodes}/$1/fw_info"
+  _wn_dir="${XRAY_NODES_DIR:-/etc/xray-node/nodes}/$1"
+  _wn_file="$_wn_dir/fw_info"
+  _wn_core=$(tr -d ' \r\n' 2>/dev/null < "$_wn_dir/core")
   _wn_pairs=$(awk '$1 ~ /^[0-9]+$/ && ($2 == "tcp" || $2 == "udp") {
     k = $1 ":" $2; if (!seen[k]++) print k
   }' "$_wn_file" 2>/dev/null)
@@ -6411,10 +6522,18 @@ _wait_node_ports() {
     _wn_first=$(_node_port "$1") || return 1
     _wn_pairs="${_wn_first%% *}:${_wn_first#* }"
   fi
+  _wn_has_tcp=0
+  for _wn_pair in $_wn_pairs; do
+    case "${_wn_pair#*:}" in tcp) _wn_has_tcp=1 ;; esac
+  done
   for _wn_pair in $_wn_pairs; do
     _wn_port=${_wn_pair%:*}; _wn_proto=${_wn_pair#*:}
     case "$_wn_port" in ''|*[!0-9]*) return 1 ;; esac
     case "$_wn_proto" in tcp|udp) ;; *) return 1 ;; esac
+    if [ "$_wn_core" = "snell-v5" ] && [ "$_wn_proto" = "udp" ] && [ "$_wn_has_tcp" = "1" ]; then
+      wait_for_port "$_wn_port" udp 3 || true
+      continue
+    fi
     wait_for_port "$_wn_port" "$_wn_proto" 15 || return 1
   done
 }
@@ -6630,6 +6749,7 @@ prepare_low_memory() {
   if [ -f "$_swapf" ]; then
     if swapon "$_swapf" >/dev/null 2>&1; then
       SWAP_OK=1
+      _fstab_append_swap
       info "已启用原来的虚拟内存文件"
       return 0
     fi
@@ -7068,9 +7188,9 @@ _snell_try_compat() { # _snell_try_compat <二进制>：Alpine 缺 glibc 或极�
     return 1
   fi
   if printf '%s' "${_SNELL_LAST_ERR:-}" | grep -qi 'libstdc++\.so' && command -v _pkg_add >/dev/null 2>&1; then
-    if command -v apt-get >/dev/null 2>&1; then
+    if command -v apt-get >/dev/null 2>&1 || command -v zypper >/dev/null 2>&1; then
       _pkg_add "正在安装 libstdc++6（Snell 运行库）" libstdc++6 || true
-    elif command -v dnf >/dev/null 2>&1 || command -v yum >/dev/null 2>&1 || command -v zypper >/dev/null 2>&1; then
+    elif command -v dnf >/dev/null 2>&1 || command -v yum >/dev/null 2>&1; then
       _pkg_add "正在安装 libstdc++（Snell 运行库）" libstdc++ || true
     fi
     _snell_bin_ok "$_stc_bin" && return 0
@@ -7100,6 +7220,21 @@ _dl_snell_inner() { # _dl_snell_inner <5|6>
   _ensure_unzip
   DL_DIR=$(pick_dldir) || die "找不到可写的下载目录"
   _sn_ver=$(_latest_snell_ver "$_sn_maj")
+  if [ "$_sn_maj" = "6" ]; then _sn_fb="$SNELL6_FALLBACK"; else _sn_fb="$SNELL5_FALLBACK"; fi
+  if ! _sn_want=$(_snell_expect_sum "$_sn_ver" "$_sn_arch"); then
+    if [ "$FORCE_DL" = "1" ] && [ -x "$_sn_bin" ]; then
+      rm -rf "$DL_DIR"
+      warn "Snell v${_sn_ver} 暂无内置可信校验值，跳过升级，保留现有版本"
+      return 0
+    fi
+    if [ "$_sn_ver" != "$_sn_fb" ] && _sn_want=$(_snell_expect_sum "$_sn_fb" "$_sn_arch"); then
+      warn "Snell v${_sn_ver} 暂无内置可信校验值，改用已校验版本 v${_sn_fb}"
+      _sn_ver="$_sn_fb"
+    else
+      rm -rf "$DL_DIR"
+      die "还没有 Snell v${_sn_ver} 的可信校验值，已停止安装，请更新脚本后再试"
+    fi
+  fi
   _sn_zip="$DL_DIR/snell-v${_sn_maj}.zip"
   _sn_url="https://dl.nssurge.com/snell/snell-server-v${_sn_ver}-linux-${_sn_arch}.zip"
   rm -f "$_sn_zip"
@@ -7111,17 +7246,12 @@ _dl_snell_inner() { # _dl_snell_inner <5|6>
     fi
     die "Snell v${_sn_maj} 下载失败：无法连接 dl.nssurge.com，请稍后重跑脚本试试。"
   fi
-  if _sn_want=$(_snell_expect_sum "$_sn_ver" "$_sn_arch"); then
-    _sn_got_sum=$(_sha256_of "$_sn_zip")
-    if [ -z "$_sn_got_sum" ] || [ "$_sn_got_sum" != "$_sn_want" ]; then
-      rm -rf "$DL_DIR"
-      die "下载的 snell-server-v${_sn_ver}-linux-${_sn_arch}.zip SHA256 校验没通过，已删除，不安装。"
-    fi
-    info "SHA256 校验通过：snell-server-v${_sn_ver}-linux-${_sn_arch}.zip"
-  else
+  _sn_got_sum=$(_sha256_of "$_sn_zip")
+  if [ -z "$_sn_got_sum" ] || [ "$_sn_got_sum" != "$_sn_want" ]; then
     rm -rf "$DL_DIR"
-    die "还没有 Snell v${_sn_ver} 的可信校验值，已停止安装，请更新脚本后再试"
+    die "下载的 snell-server-v${_sn_ver}-linux-${_sn_arch}.zip SHA256 校验没通过，已删除，不安装。"
   fi
+  info "SHA256 校验通过：snell-server-v${_sn_ver}-linux-${_sn_arch}.zip"
   unzip -t -q "$_sn_zip" >/dev/null 2>&1 || { rm -rf "$DL_DIR"; die "下载的 Snell 安装包已损坏，请重跑脚本重新下载"; }
   rm -rf "$DL_DIR/snell-dl" && mkdir -p "$DL_DIR/snell-dl"
   rm -f "${_sn_bin}.new"
@@ -7187,6 +7317,7 @@ _dl_tsubasa_inner() {
       return 0
     fi
   fi
+  _tsubasa_asset "0" >/dev/null || die "Tsubasa 官方目前只提供 x86_64 和 ARM64 程序，不支持当前架构：$(uname -m)"
   _ts_latest=$(_latest_tsubasa_ver) || die "取不到 Tsubasa 版本号，无法核对校验值，已停止安装"
   _ts_asset=$(_tsubasa_asset "$_ts_latest") || die "Tsubasa 官方目前只提供 x86_64 和 ARM64 程序，不支持当前架构：$(uname -m)"
   recover_disk_space
@@ -7217,16 +7348,22 @@ _dl_tsubasa_inner() {
   _verify_dl "$_ts_tgz" "AFK-in-RL/tsubasa" "v${_ts_latest}" "$_ts_asset" \
     || { rm -rf "$DL_DIR"; die "Tsubasa 安装包校验没通过，已停止。请稍后重跑脚本"; }
   rm -rf "$DL_DIR/ts-dl" "${TSUBASA_BIN}.new"
-  mkdir -p "$DL_DIR/ts-dl" || { rm -rf "$DL_DIR"; die "无法创建 Tsubasa 解压目录"; }
-  _pace_start
-  tar -xzf "$_ts_tgz" -C "$DL_DIR/ts-dl" >/dev/null 2>&1 \
-    || { _pace_stop; rm -rf "$DL_DIR"; die "解压 Tsubasa 安装包失败"; }
-  _ts_found=$(find "$DL_DIR/ts-dl" -type f -name 'tsubasa-tun' 2>/dev/null | head -1)
-  [ -n "$_ts_found" ] && [ -s "$_ts_found" ] || { _pace_stop; rm -rf "$DL_DIR"; die "解压后没找到 tsubasa-tun 文件"; }
-  { install -m 0755 "$_ts_found" "${TSUBASA_BIN}.new" 2>/dev/null \
-    || { cp -f "$_ts_found" "${TSUBASA_BIN}.new" && chmod 0755 "${TSUBASA_BIN}.new"; }; } \
-    || { _pace_stop; rm -rf "$DL_DIR"; rm -f "${TSUBASA_BIN}.new"; die "安装 Tsubasa 失败"; }
-  _pace_stop
+  _ts_entry=$(tar tzf "$_ts_tgz" 2>/dev/null | awk '/(^|\/)tsubasa-tun$/ { print; exit }')
+  if [ -n "$_ts_entry" ] && command -v _unpack_drip >/dev/null 2>&1 \
+    && _unpack_drip tgz "$_ts_tgz" "$_ts_entry" "${TSUBASA_BIN}.new"; then
+    chmod 0755 "${TSUBASA_BIN}.new" || { rm -rf "$DL_DIR"; rm -f "${TSUBASA_BIN}.new"; die "安装 Tsubasa 失败"; }
+  else
+    mkdir -p "$DL_DIR/ts-dl" || { rm -rf "$DL_DIR"; die "无法创建 Tsubasa 解压目录"; }
+    _pace_start
+    tar -xzf "$_ts_tgz" -C "$DL_DIR/ts-dl" >/dev/null 2>&1 \
+      || { _pace_stop; rm -rf "$DL_DIR"; die "解压 Tsubasa 安装包失败"; }
+    _ts_found=$(find "$DL_DIR/ts-dl" -type f -name 'tsubasa-tun' 2>/dev/null | head -1)
+    [ -n "$_ts_found" ] && [ -s "$_ts_found" ] || { _pace_stop; rm -rf "$DL_DIR"; die "解压后没找到 tsubasa-tun 文件"; }
+    { install -m 0755 "$_ts_found" "${TSUBASA_BIN}.new" 2>/dev/null \
+      || { cp -f "$_ts_found" "${TSUBASA_BIN}.new" && chmod 0755 "${TSUBASA_BIN}.new"; }; } \
+      || { _pace_stop; rm -rf "$DL_DIR"; rm -f "${TSUBASA_BIN}.new"; die "安装 Tsubasa 失败"; }
+    _pace_stop
+  fi
   rm -rf "$DL_DIR"
   drop_page_cache
   _ts_run=$("${TSUBASA_BIN}.new" -version 2>&1)
@@ -7362,7 +7499,7 @@ _drop_partial_node() {
   # 装到一半为这个节点放行的防火墙端口（证书用的 fw_acme、节点自己的 fw_info）也撤掉
   _dp_watch="${XRAY_BIN_DIR:-/usr/local/bin}/xray-node-watch"
   _dp_d="${_dp_dir%/}"
-  if [ ! -x "$_dp_watch" ] && { [ -f "$_dp_d/fw_info" ] || [ -f "$_dp_d/fw_acme" ]; }; then
+  if [ ! -x "$_dp_watch" ] && { [ -f "$_dp_d/fw_info" ] || [ -f "$_dp_d/fw_acme" ] || [ -f "$_dp_d/acme_sh" ]; }; then
     install_watch_bin >/dev/null 2>&1 || true
   fi
   if [ -x "$_dp_watch" ]; then
@@ -7370,6 +7507,7 @@ _drop_partial_node() {
       "$_dp_watch" undo "$_dp_d/fw_acme" >/dev/null 2>&1
     fi
     [ -f "$_dp_d/fw_info" ] && "$_dp_watch" undo "$_dp_d/fw_info" >/dev/null 2>&1
+    [ -f "$_dp_d/acme_sh" ] && "$_dp_watch" acme-forget "$_dp_id" >/dev/null 2>&1
   fi
   rm -rf "$_dp_dir"
 }
@@ -7580,16 +7718,24 @@ _dep_log=""
 # 放里面会导致"依赖本来就齐"时函数根本没定义、调用直接报错。
 # 有的精简系统没有 timeout。没有就自己计时，避免装 curl 时先报 timeout: not found。
 _cert_pin() { # _cert_pin <cert.pem> -> 证书的 SHA256（大写十六进制）。没有 openssl 也能算
+  [ -s "$1" ] || return 1
+  _cp_der="$1.der.$$"
+  rm -f "$_cp_der"
   if command -v openssl >/dev/null 2>&1; then
-    _cp=$(openssl x509 -in "$1" -outform der 2>/dev/null | openssl dgst -sha256 2>/dev/null | awk '{print toupper($NF)}')
+    openssl x509 -in "$1" -outform der -out "$_cp_der" 2>/dev/null || { rm -f "$_cp_der"; return 1; }
   else
-    _cp_der="$1.der.$$"
-    awk '/BEGIN CERTIFICATE/{p=1;next} /END CERTIFICATE/{exit} p' "$1" | base64 -d > "$_cp_der" 2>/dev/null
-    _cp=$(_sha256_of "$_cp_der" | tr 'a-f' 'A-F')
-    rm -f "$_cp_der"
+    awk '/BEGIN CERTIFICATE/{p=1;next} /END CERTIFICATE/{exit} p' "$1" | base64 -d > "$_cp_der" 2>/dev/null || { rm -f "$_cp_der"; return 1; }
   fi
+  [ -s "$_cp_der" ] || { rm -f "$_cp_der"; return 1; }
+  if command -v openssl >/dev/null 2>&1; then
+    _cp=$(openssl dgst -sha256 "$_cp_der" 2>/dev/null | awk '{print toupper($NF)}')
+  else
+    _cp=$(_sha256_of "$_cp_der" | tr 'a-f' 'A-F')
+  fi
+  rm -f "$_cp_der"
   case "$_cp" in *[!0-9A-F]*|"") return 1 ;; esac
   [ "${#_cp}" -eq 64 ] || return 1
+  [ "$_cp" = "E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855" ] && return 1
   printf '%s' "$_cp"
 }
 
@@ -9283,10 +9429,20 @@ case "$PROTO" in
     ;;
   vmess)
     _json="{\"v\":\"2\",\"ps\":\"${NODE_NAME}\",\"add\":\"${SERVER_IP}\",\"port\":\"${LINK_PORT}\",\"id\":\"${UUID}\",\"aid\":\"0\",\"scy\":\"auto\",\"net\":\"ws\",\"type\":\"none\",\"host\":\"\",\"path\":\"${WS_PATH}\",\"tls\":\"\"}"
-    LINK="vmess://$(printf "%s" "$_json" | base64 2>/dev/null | tr -d '\r\n')"
+    if command -v base64 >/dev/null 2>&1; then
+      _vm_b64=$(printf "%s" "$_json" | base64 2>/dev/null | tr -d '\r\n')
+    elif command -v openssl >/dev/null 2>&1; then
+      _vm_b64=$(printf "%s" "$_json" | openssl base64 -A 2>/dev/null | tr -d '\r\n')
+    else
+      _vm_b64=""
+    fi
+    [ -n "$_vm_b64" ] || die "无法生成 VMess 链接：系统缺少 base64 / openssl 命令"
+    LINK="vmess://${_vm_b64}"
     ;;
   ss)
-    LINK="ss://$(printf "%s" "2022-blake3-aes-128-gcm:${SS_PASS}" | b64url)@${LINK_IP}:${LINK_PORT}#${NAME_ENC}"
+    _ss_b64=$(printf "%s" "2022-blake3-aes-128-gcm:${SS_PASS}" | b64url)
+    [ -n "$_ss_b64" ] || die "无法生成 Shadowsocks 链接：系统缺少 base64 / openssl 命令"
+    LINK="ss://${_ss_b64}@${LINK_IP}:${LINK_PORT}#${NAME_ENC}"
     ;;
   anytls)
     LINK="anytls://${ANYTLS_PASS}@${LINK_IP}:${LINK_PORT}?security=reality&sni=${REALITY_DOMAIN}&fp=${REALITY_FP:-chrome}&pbk=${REALITY_PUB}&sid=${REALITY_SID}&type=tcp#${NAME_ENC}"

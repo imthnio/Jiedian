@@ -31,7 +31,7 @@
 | 仓库文件 | 作用 |
 |---|---|
 | `README.md` | 给用户看的说明，内容尽量少。**里面那一行安装命令是唯一入口**：自动识别系统、没 curl 先装、DNS 坏了换、GitHub 连不上换镜像，然后下载 `install.sh` 运行。 |
-| `install.sh` | 全部逻辑，一个 POSIX sh 文件，约 9400 行。装节点、更新内核、节点管理都在这里。开头是很长的注释（用法和“名词小词典”），后面按 `# ---------- 编号. 标题 ----------` 分节（搜 `# ----------` 看目录）。 |
+| `install.sh` | 全部逻辑，一个 POSIX sh 文件，约 9800 行。装节点、更新内核、节点管理都在这里。开头是很长的注释（用法和“名词小词典”），后面按 `# ---------- 编号. 标题 ----------` 分节（搜 `# ----------` 看目录）。 |
 | `AGENTS.md` | 本文件：给所有 AI 和维护者看的唯一手册（开发规矩 + 排障手册 + 历史故障）。 |
 | `tests/*.py` | Python unittest。从 `install.sh` / `README.md` 里切出片段，用假命令（stub）在本机跑。 |
 
@@ -204,7 +204,7 @@ cd tests && python3 -m unittest discover
 | `[3/4] 节点用哪个端口？`、公网映射端口 | `5. 问：端口`（`rand_port`、`port_in_use`） |
 | `[4/4] REALITY 伪装成哪个网站？`、指纹 | `6. REALITY 伪装域名`（`_reality_ask_fp`） |
 | `[生成] 随机生成账号和密码…` | `7. 随机生成 UUID / 密码` |
-| `[下载] 获取 Xray 内核…` | `8. 下载内核`（`dl_xray` / `dl_singbox` / `dl_hysteria` / `dl_snell`，GitHub 下载走 `_gh_get`、校验走 `_verify_dl`，Snell 走 `dl.nssurge.com` + 内置 SHA256） |
+| `[下载] 获取 Xray 内核…` | `8. 下载内核`（`dl_xray` / `dl_singbox` / `dl_hysteria` / `dl_snell` / `dl_tsubasa`，GitHub 下载走 `_gh_get`、校验走 `_verify_dl`，Snell 走 `dl.nssurge.com` + 内置 SHA256） |
 | `[密钥] 生成 REALITY 密钥…` | `9. REALITY 密钥对` |
 | `[检查] 验证伪装域名从这台 VPS 是否可用…` | `9c. REALITY 伪装域名可用性检查` |
 | `[配置] 写入配置…` | `10. 写配置文件`（Hysteria2、sing-box 各有单独一节） |
@@ -262,7 +262,7 @@ cd tests && python3 -m unittest discover
 
 ### 7.6 `正在检测公网 IP…` 卡住，或地址不对
 
-- `get_ip`（`0. 打印小工具` 一节）。依次问几个查 IP 的网站，每个都有超时。NAT 小鸡只有 busybox wget 时也要能查到。
+- `get_ip`（`0. 打印小工具` 一节）。依次问几个查 IP 的网站，每个都有超时；GNU `wget` 限次 `-t 2`（`_geo_cc` 为 `-t 1`），仅 BusyBox `wget` 回退无 `-4/-6` 重试。NAT 小鸡只有 busybox wget 时也要能查到。
 - 查不到会让用户手动输入，可以填 IP 也可以填域名（`_valid_ip`、`_valid_host`、`_resolve_host`）。测试在 `tests/test_ip_input.py`。
 - 地区查不到只影响默认节点名（`_geo_cc`、`_cc_name`），不影响安装。
 
@@ -384,6 +384,7 @@ os.write(fd, b'\x03')
 
 | 现象 | 根本原因 | 修法 | 教训 |
 |---|---|---|---|
+| 纯 GNU `wget` 机器查 IP/地区卡死数十分钟；`/etc/resolv.conf` 符号链接切 DNS64 失败可能覆写目标文件或静默吞掉还原报错；`_cert_pin` 异常时返回空数据 SHA256（`E3B0C442...`）；仅听 TCP 的 Snell v5 升级必失败且回滚失败；无 `nf_conntrack` 时设备限制漏计 IPv6 UDP；`xray-node-watch` 并发锁冲突误翻 `fw_acme.state`；装了 `wg-luodi`/Tsubasa 后 Hysteria2 误判双栈/漏出内网或 WARP IPv6；Snell 上游发未内置校验值的新版导致全网新装失败；多处 P2 兼容细节（`ufw DENY` 误判、`/usr/local/bin` 目录缺失、`gh_api_dl` `grep -B10`、Alpine 纯 IPv6 端口跳跃工具探测、`_ipv6_strip_links` 漏删多协议 IPv6 链接、`firewall-cmd --reload` 循环内重复重载、`xray-node-limit` `_disarm` 竞态、nohup `pkill` 缺 `sleep 1`、`_hy_acmesh_issue` 非原子写证、`listenHTTPS` 未随单栈回退、`_drop_partial_node` 漏调 `acme-forget`、`vmess`/`ss` 缺 `base64` 回退、`tsubasa` 架构检查顺序与小内存解压） | `get_ip`/`_geo_cc` 未给 GNU `wget` 加 `-t`；`_dns64_on` 符号链接回退 `cp -P` 后穿透覆写，`_dns64_off` 忽略失败；`_cert_pin` 管道吞错并对 0 字节算哈希；`_wait_node_ports` 未对齐 11b 节对 `snell-v5` 的 UDP 放宽；`conntrack -L` 默认仅 IPv4；`_fw_undo`/`_fw_redo` 缺 `iptables -w` 且不传播失败；`_hy_local_ipv4`/`_hy_local_ipv6`/`_v6_listen_ok` 未排除 `wg-luodi` 与 `tsub*`；`_dl_snell_inner` 下载后才查校验值且不回退已校验版本 | `get_ip`/`_geo_cc` 检测 GNU `wget` 加 `-t 2`/`-t 1`；`_dns64_on` 对符号链接仅用 `mv` 失败即停，`_dns64_off` 失败告警并返回非 0；`_cert_pin` 落盘验非空并拒空哈希；`_wait_node_ports` 对 `snell-v5` 仅强检 TCP；`xray-node-limit` 同时查 `conntrack -L` IPv4+IPv6；`xray-node-watch` 补 `iptables -w` 与失败传播；双栈探测排除 `wg-luodi`/`tsub*`；`_dl_snell_inner` 先验校验值再下载，未内置版本新装回退已校验版、升级跳过；同步修复上述全部 P2 细节并补齐回归测试 | GNU 工具重试上限、符号链接原地覆写、管道空输入哈希、IPv4/IPv6 双栈探测与虚拟网卡隔离均需做失败路径单测 |
 | 全部卸载后残留 `tsubasa-tun`；关 IPv6 时 Tsubasa 未改为只听 IPv4 且 IPv6 链接未清除；GitHub API 资产无 `digest` 时可能串读下一资产校验值；替换 DNS 符号链接失败时残留新建的 `.xray-node-orig` | `_uninstall_all` 漏列 `tsubasa-tun`；`_ipv6_rebind_nodes` 按 Snell TCP 逻辑处理 `config.conf` 未适配 Tsubasa 引号与 UDP 监听；`_gh_expect_sum` 遇到下一个 `"name"` 未重置 `hit`；`_dns_fix_broken` 在删链接失败时漏清 `_dfb_bak` | `_uninstall_all` 补齐 `tsubasa-tun`；`_ipv6_rebind_nodes` 与 `_ipv6_strip_links` 适配 Tsubasa；`_gh_expect_sum` 按 `"name"` 重置 `hit`；`_dns_fix_broken` 失败时清理新建备份 | 新增协议须同步检查卸载清单与 IPv6 开关路径；流式解析 JSON 须在对象边界重置匹配状态 |
 | 管理菜单掩盖删除失败，设备数限制改不动仍报成功 | 退出码被覆盖，写入和清除未检查 | 传递失败状态，临时文件写好再换上 | 失败要从子命令测到主菜单 |
 | 节点保存或卸载失败仍报成功，已有永久规则可能被误删 | 忽略写入和删除失败，只查运行规则 | 资料写好后再改名，失败停止卸载，分开查永久规则，记录失败撤销新增规则 | 覆盖写入、改名、重载与删除失败 |

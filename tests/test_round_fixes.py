@@ -1142,6 +1142,250 @@ class FullAuditRound2FixesTest(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertEqual(r.stdout.strip(), "20007")
 
+    def test_round5_gnu_wget_caps_retries_and_avoids_duplicate_call(self):
+        fn_ip = between("get_ip() {", "\n# ---------- 下载工具 ----------")
+        fn_geo = between("_geo_cc() {", "\n_urlenc() {")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            b = root / "bin"
+            b.mkdir()
+            for tool in ("grep", "tr", "awk", "sed", "wc"):
+                src = shutil.which(tool)
+                if src:
+                    os.symlink(src, b / tool)
+            log = root / "wget.log"
+            # GNU Wget：get_ip 传 -t 2 且失败后不重复无参数调用；_geo_cc 传 -t 1
+            (b / "wget").write_text(
+                f'#!/bin/sh\nif [ "$1" = "-V" ]; then echo "GNU Wget 1.21"; exit 0; fi\n'
+                f'echo "WGET $*" >> "{log}"\n'
+                f'case "$*" in *api.ipify.org*) echo "1.2.3.4"; exit 0 ;; *api.ip.sb*) echo "{{\\"country_code\\":\\"JP\\"}}"; exit 0 ;; esac\n'
+                f'exit 1\n'
+            )
+            (b / "wget").chmod(0o755)
+            (b / "ip").write_text("#!/bin/sh\nexit 1\n")
+            (b / "ip").chmod(0o755)
+            r1 = subprocess.run(["sh", "-c", f'PATH="{b}"\n{fn_ip}\nget_ip 4\n'], text=True, capture_output=True)
+            self.assertEqual(r1.returncode, 0, r1.stderr)
+            self.assertEqual(r1.stdout.strip(), "1.2.3.4")
+            lines = log.read_text().splitlines()
+            # 第一次失败（ifconfig.me）后直接试下一个 URL，不应重复调用无 -4 的 ifconfig.me
+            self.assertEqual(len(lines), 2, lines)
+            self.assertIn("-t 2 -4 https://ifconfig.me", lines[0])
+            self.assertIn("-t 2 -4 https://api.ipify.org", lines[1])
+
+            log.unlink()
+            r2 = subprocess.run(["sh", "-c", f'PATH="{b}"\n{fn_geo}\n_geo_cc 1.2.3.4 4\n'], text=True, capture_output=True)
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            self.assertEqual(r2.stdout.strip(), "JP")
+            glines = log.read_text().splitlines()
+            self.assertIn("-T 6 -t 1 https://ipinfo.io/1.2.3.4/country", glines[0])
+
+            # BusyBox wget：不传 -t，get_ip 失败后回退无 -4 调用
+            log.unlink()
+            (b / "wget").write_text(
+                f'#!/bin/sh\nif [ "$1" = "-V" ]; then echo "BusyBox v1.36.1" >&2; exit 1; fi\n'
+                f'echo "BB $*" >> "{log}"\n'
+                f'for a in "$@"; do [ "$a" = "-4" ] && exit 1; done\n'
+                f'echo "5.6.7.8"\n'
+            )
+            r3 = subprocess.run(["sh", "-c", f'PATH="{b}"\n{fn_ip}\nget_ip 4\n'], text=True, capture_output=True)
+            self.assertEqual(r3.returncode, 0, r3.stderr)
+            self.assertEqual(r3.stdout.strip(), "5.6.7.8")
+            blines = log.read_text().splitlines()
+            self.assertFalse(any("-t " in l for l in blines), blines)
+            self.assertEqual(len(blines), 2, blines)
+
+    def test_round5_dns64_symlink_fail_closed_and_off_reports_error(self):
+        fns = between("_dns64_on() {", "\n_dns64_recover() {")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "stub.conf"
+            target.write_text("nameserver 127.0.0.53\n")
+            resolv = root / "resolv.conf"
+            resolv.symlink_to(target)
+            patched = fns.replace("/etc/resolv.conf", str(resolv))
+            # mv 失败时，符号链接目标绝不能被覆写
+            r = subprocess.run(
+                ["sh", "-c", f'DNS64_SERVERS="2a00:1098:2b::1"\n_DNS64_ON=0\n_no_ipv4_route() {{ return 0; }}\nwarn() {{ echo "WARN $1"; }}\nmv() {{ return 1; }}\n{patched}\n_dns64_on\n'],
+                text=True, capture_output=True,
+            )
+            self.assertNotEqual(r.returncode, 0)
+            self.assertEqual(target.read_text(), "nameserver 127.0.0.53\n")
+            self.assertTrue(resolv.is_symlink())
+
+            # _dns64_off 还原失败时：警告、返回非 0，保持 _DNS64_ON=1 且不删备份
+            bak = root / "resolv.conf.xray-node-bak"
+            bak.write_text("nameserver 9.9.9.9\n")
+            r_off = subprocess.run(
+                ["sh", "-c", f'_DNS64_ON=1\nwarn() {{ echo "WARN $1"; }}\nrm() {{ return 1; }}\ncat() {{ return 1; }}\n{patched}\n_dns64_off; rc=$?; echo "RC=$rc ON=$_DNS64_ON"\n'],
+                text=True, capture_output=True,
+            )
+            self.assertIn("RC=1 ON=1", r_off.stdout)
+            self.assertIn("WARN 临时 DNS64 还原失败", r_off.stdout)
+            self.assertTrue(bak.exists())
+
+    def test_round5_fw_allow_ufw_deny_still_adds_allow(self):
+        fn = between("_fw_allow() {", "\n# ---------- 定时节点")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            b = root / "bin"
+            b.mkdir()
+            for tool in ("grep", "tr", "cat"):
+                src = shutil.which(tool)
+                if src:
+                    os.symlink(src, b / tool)
+            log = root / "ufw.log"
+            (b / "ufw").write_text(
+                f'#!/bin/sh\nif [ "$1" = "status" ]; then echo "443/tcp DENY IN Anywhere"; exit 0; fi\n'
+                f'echo "UFW $*" >> "{log}"\nexit 0\n'
+            )
+            (b / "ufw").chmod(0o755)
+            fw_info = root / "fw_info"
+            r = subprocess.run(
+                ["sh", "-c", f'PATH="{b}"\ninfo() {{ :; }}\nwarn() {{ :; }}\n{fn}\n_fw_allow 443 tcp 4 "{fw_info}" 1\n'],
+                text=True, capture_output=True,
+            )
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("UFW allow 443/tcp", log.read_text())
+            self.assertTrue(fw_info.read_text().startswith("443 tcp 1 "))
+
+    def test_round5_gh_api_dl_parses_minified_json_posix(self):
+        fn = between("gh_api_dl() {", "\n# 有 curl 就用 curl")
+        r = subprocess.run(
+            ["sh", "-c",
+             f'{fn}\n'
+             '_http_body() { printf \'{"id":1,"assets":[{"id":100,"name":"other.zip"},{"id":202501,"name":"Xray-linux-64.zip"}]}\'; }\n'
+             '_http_save() { printf "SAVE %s %s %s\\n" "$1" "$2" "$3"; }\n'
+             'gh_api_dl "XTLS/Xray-core" "Xray-linux-64.zip" "/tmp/out.zip"\n'],
+            text=True, capture_output=True,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("https://api.github.com/repos/XTLS/Xray-core/releases/assets/202501 /tmp/out.zip Accept: application/octet-stream", r.stdout)
+
+    def test_round5_cert_pin_rejects_empty_and_invalid_cert(self):
+        fns = between("_sha256_of() {", "\n# _gh_get ") + "\n" + between("_cert_pin() {", "\n_timeout_cmd() {")
+        empty_sha = "E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bad = root / "bad.pem"
+            bad.write_text("not a cert\n")
+            # 1) 有 openssl 但证书无效：必须返回非 0，绝不输出空数据 SHA256
+            r1 = subprocess.run(["sh", "-c", f'{fns}\n_cert_pin "{bad}"\n'], text=True, capture_output=True)
+            self.assertNotEqual(r1.returncode, 0)
+            self.assertNotIn(empty_sha, r1.stdout)
+            # 2) 无 openssl 且无 base64：必须返回非 0，绝不输出空数据 SHA256
+            b = root / "bin"
+            b.mkdir()
+            for tool in ("awk", "rm", "tr", "sha256sum", "shasum", "cat"):
+                src = shutil.which(tool)
+                if src:
+                    os.symlink(src, b / tool)
+            r2 = subprocess.run(["sh", "-c", f'PATH="{b}"\n{fns}\n_cert_pin "{bad}"\n'], text=True, capture_output=True)
+            self.assertNotEqual(r2.returncode, 0)
+            self.assertNotIn(empty_sha, r2.stdout)
+
+    def test_round5_wait_node_ports_allows_snell5_tcp_only(self):
+        fns = between("_node_port() {", "\n_ver_num() {")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            n5 = root / "1"
+            n5.mkdir()
+            (n5 / "core").write_text("snell-v5\n")
+            (n5 / "fw_info").write_text("23456 tcp 0 0 1 4\n23456 udp 0 0 1 4\n")
+            nx = root / "2"
+            nx.mkdir()
+            (nx / "core").write_text("xray\n")
+            (nx / "fw_info").write_text("23457 tcp 0 0 1 4\n23457 udp 0 0 1 4\n")
+            stub = 'wait_for_port() { [ "$2" = "tcp" ]; }\n'
+            r1 = subprocess.run(["sh", "-c", f'XRAY_NODES_DIR="{root}"\n{stub}{fns}\n_wait_node_ports 1\n'], text=True, capture_output=True)
+            self.assertEqual(r1.returncode, 0, r1.stderr)
+            r2 = subprocess.run(["sh", "-c", f'XRAY_NODES_DIR="{root}"\n{stub}{fns}\n_wait_node_ports 2\n'], text=True, capture_output=True)
+            self.assertNotEqual(r2.returncode, 0)
+
+    def test_round5_hy_set_listen_updates_listenHTTPS_and_cleans_tmp(self):
+        fn = between("_hy_set_listen() {", "\n_hy_read_listen() {")
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "config.yaml"
+            cfg.write_text('listen: ":443"\nmasquerade:\n  type: proxy\n  listenHTTPS: ":443"\n')
+            r = subprocess.run(["sh", "-c", f'{fn}\n_hy_set_listen "{cfg}" "0.0.0.0:443"\n'], text=True, capture_output=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            text = cfg.read_text()
+            self.assertIn('listen: "0.0.0.0:443"', text)
+            self.assertIn('listenHTTPS: "0.0.0.0:443"', text)
+            # 无 listen 行时返回失败且不残留 .tmp
+            bad = Path(tmp) / "bad.yaml"
+            bad.write_text("auth:\n  type: password\n")
+            r2 = subprocess.run(["sh", "-c", f'{fn}\n_hy_set_listen "{bad}" "0.0.0.0:443"\n'], text=True, capture_output=True)
+            self.assertNotEqual(r2.returncode, 0)
+            self.assertFalse(Path(str(bad) + ".tmp").exists())
+
+    def test_round5_ipv6_strip_links_covers_all_protocols(self):
+        fn = between("_ipv6_strip_links() {", "\n_ipv6_turn_off() {")
+        with tempfile.TemporaryDirectory() as tmp:
+            nd = Path(tmp) / "1"
+            nd.mkdir()
+            (nd / "node.txt").write_text(
+                "vless://u@1.2.3.4:443#v4\n"
+                "vless://u@[2001:db8::1]:443#v6\n"
+                "trojan://p@[2001:db8::1]:443#v6\n"
+                "ss://abc@[2001:db8::1]:443#v6\n"
+                "socks5://u:p@[2001:db8::1]:1080#v6\n"
+                "v4Node = VLESS,1.2.3.4,443,u\n"
+                "v6Node = VLESS,2001:db8::1,443,u\n"
+                "v6Socks = SOCKS5,2001:db8::1,1080,u,p\n"
+            )
+            r = subprocess.run(["sh", "-c", f'XRAY_NODES_DIR="{tmp}"\n{fn}\n_ipv6_strip_links\n'], text=True, capture_output=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            out = (nd / "node.txt").read_text()
+            self.assertIn("vless://u@1.2.3.4:443#v4", out)
+            self.assertIn("v4Node = VLESS,1.2.3.4,443,u", out)
+            self.assertNotIn("2001:db8::1", out)
+
+    def test_round5_vmess_and_ss_b64_fallback_and_empty_guard(self):
+        b64_fn = between("b64url() {", "\n# 找出这台服务器的公网 IP")
+        sec13 = between("# ---------- 13. 生成节点链接 ----------", "# ---------- 14. 保存 + jiedian 命令 ----------")
+        start = sec13.index("  vmess)\n")
+        block = sec13[start:sec13.index("\n  anytls)", start)]
+        with tempfile.TemporaryDirectory() as tmp:
+            b = Path(tmp) / "bin"
+            b.mkdir()
+            for tool in ("tr", "openssl"):
+                src = shutil.which(tool)
+                if src:
+                    os.symlink(src, b / tool)
+            # 无 base64 但有 openssl：回退 openssl base64 -A 成功
+            r = subprocess.run(
+                ["sh", "-c",
+                 f'PATH="{b}"\ndie() {{ echo "DIE $1"; exit 1; }}\n{b64_fn}\n'
+                 'NODE_NAME=n SERVER_IP=1.2.3.4 LINK_IP=1.2.3.4 LINK_PORT=443 UUID=u WS_PATH=/p SS_PASS=pass NAME_ENC=n\n'
+                 'for PROTO in vmess ss; do\ncase "$PROTO" in\n' + block + '\nesac\necho "$PROTO=$LINK"\ndone\n'],
+                text=True, capture_output=True,
+            )
+            self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+            self.assertRegex(r.stdout, r"vmess=vmess://[A-Za-z0-9+/=]+")
+            self.assertRegex(r.stdout, r"ss=ss://[A-Za-z0-9_-]+@1\.2\.3\.4:443#n")
+            # base64 和 openssl 都没有时：die 而不是生成空链接
+            (b / "openssl").unlink()
+            r_fail = subprocess.run(
+                ["sh", "-c",
+                 f'PATH="{b}"\ndie() {{ echo "DIE $1"; exit 1; }}\n{b64_fn}\n'
+                 'NODE_NAME=n SERVER_IP=1.2.3.4 LINK_IP=1.2.3.4 LINK_PORT=443 UUID=u WS_PATH=/p SS_PASS=pass NAME_ENC=n\n'
+                 'PROTO=vmess; case "$PROTO" in\n' + block + '\nesac\n'],
+                text=True, capture_output=True,
+            )
+            self.assertNotEqual(r_fail.returncode, 0)
+            self.assertIn("DIE 无法生成 VMess 链接", r_fail.stdout)
+
+    def test_round5_structural_guards(self):
+        self.assertIn("mkdir -p /usr/local/bin && chmod 755 /usr/local/bin", between("_save_fw_light() {", "\n# 把刚加的放行规则保存下来"))
+        self.assertIn('_hop_ensure_tool "$1"', between("_hy_hop_probe() {", "\n# ---------- 端口跳跃小程序"))
+        self.assertIn('pkill -f "$_si_cfg" >/dev/null 2>&1 && sleep 1', between("_svc_install() {", "\n_svc_restart() {"))
+        self.assertIn("key.pem.acme", between("_hy_acmesh_issue() {", "\n# 写 Hysteria2 的配置文件"))
+        self.assertIn("_fstab_append_swap", between('if [ -f "$_swapf" ]; then', 'info "正在做 ${_sw}MB 虚拟内存'))
+        self.assertIn("command -v zypper >/dev/null 2>&1; then\n      _pkg_add \"正在安装 libstdc++6", between("_snell_try_compat() {", "\n_dl_snell_inner() {"))
+        self.assertIn("_ffwl_dirty=1", between("_del_fw() {", "\n_delete_node() {"))
+        self.assertIn("_ffwl_dirty=1", between("_del_fw_rules() {", "\n_del_node() {"))
+
 
 if __name__ == "__main__":
     unittest.main()
