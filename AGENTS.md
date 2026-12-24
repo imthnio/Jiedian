@@ -40,8 +40,8 @@
 | 路径 | 内容 |
 |---|---|
 | `/etc/xray-node/nodes/<编号>/` | 一个节点一个目录，互不影响 |
-| `…/config.json`、`config.yaml` 或 `config.conf` | 内核配置（Xray、sing-box 用 json；官方 Hysteria2 用 yaml；Snell v5/v6 用 conf） |
-| `…/core` | 这个节点用哪个内核：`xray` / `sing-box` / `hysteria` / `snell-v5` / `snell-v6` |
+| `…/config.json`、`config.yaml` 或 `config.conf` | 内核配置（Xray、sing-box 用 json；官方 Hysteria2 用 yaml；Snell v5/v6 与 Tsubasa 用 conf） |
+| `…/core` | 这个节点用哪个内核：`xray` / `sing-box` / `hysteria` / `snell-v5` / `snell-v6` / `tsubasa` |
 | `…/node.txt` | 给用户看的全部参数和链接，`jiedian all` 显示的就是它 |
 | `…/name`、`…/link_port` | 节点名；NAT 小鸡的公网映射端口 |
 | `…/fw_info` | 这个节点放行了哪些端口（第一行是“端口 协议”），删节点时照着撤销 |
@@ -51,14 +51,14 @@
 | `/etc/xray-node/install.sh` | 上次运行的脚本副本，`gl` 断网时用 |
 | `/etc/xray-node/our_bins` | 哪些内核是本脚本装的（卸载时只删这些） |
 | `/etc/xray-node/rules.v4`、`rules.v6` | 存盘的防火墙规则 |
-| `/usr/local/bin/xray`、`sing-box`、`hysteria`、`snell-server-v5`、`snell-server-v6` | 各协议对应的内核 |
+| `/usr/local/bin/xray`、`sing-box`、`hysteria`、`snell-server-v5`、`snell-server-v6`、`tsubasa-tun` | 各协议对应的内核 |
 | `/usr/local/bin/jiedian`、`shanjiedian`、`gl` | 三个快捷命令（`gl` 打开主菜单，先取最新 `install.sh`，取不到用 `/etc/xray-node/install.sh`） |
 | `/usr/local/bin/xray-node-watch` | 每分钟巡检：补端口跳跃规则、回程路由、证书续期时开关 80/443 |
 | `/usr/local/bin/xray-node-hop`、`-route`、`-limit`、`-expire`、`-fw-restore`、`-run` | 端口跳跃、回程路由、设备限制、到点删除、开机恢复防火墙、启动包装 |
 | `/var/log/xray-node-watch.log`、`-limit.log`、`-expire.log` | 后台小程序的日志 |
 | `/etc/resolv.conf.xray-node-orig` | 换 DNS 之前的备份（没换过就没有） |
 
-- 服务名：systemd 是 `xray-node@<编号>`、`hysteria-node@<编号>`、`singbox-node@<编号>`、`snell-v5-node@<编号>`、`snell-v6-node@<编号>` 模板实例；Alpine（OpenRC）是 `xray-node-<编号>`，用 `rc-status` 看。
+- 服务名：systemd 是 `xray-node@<编号>`、`hysteria-node@<编号>`、`singbox-node@<编号>`、`snell-v5-node@<编号>`、`snell-v6-node@<编号>`、`tsubasa-node@<编号>` 模板实例；Alpine（OpenRC）是 `xray-node-<编号>`，用 `rc-status` 看。
 - **所有后台小程序都是 `install.sh` 里用 heredoc 写出来的**（`install_hop_bin`、`install_route_bin`、`install_watch_bin`、`install_expire_bins`、`install_limit_bin`、`write_helper_cmds`、`_write_gl_cmd`）。改它们要改 `install.sh` 里的这些函数，不是改机器上的文件；用户重跑一次脚本就会被覆盖成新的。
 
 ---
@@ -171,6 +171,7 @@ cd tests && python3 -m unittest discover
 | `tests/test_wgluodi.py` | 和 WireGuard 落地脚本的配合 |
 | `tests/test_snell.py` | Snell v5 / v6 下载、校验、配置、客户端行、生命周期与全面检查修复回归 |
 | `tests/test_socks5.py` | SOCKS5 协议配置、链接、Loon / Surge / mihomo / Telegram 行、jiedian 展示与全面检查修复回归 |
+| `tests/test_tsubasa.py` | Tsubasa 协议下载、SHA256 校验、配置、tsubasa:// 链接、服务生命周期与 jiedian 展示 |
 | `tests/test_audit.py` | 入口摘要、DNS 失败恢复、临时文件、接口地址、下载校验和升级回滚 |
 | `tests/test_round_fixes.py` | 历次全面检查修掉的零散问题 |
 

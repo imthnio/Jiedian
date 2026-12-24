@@ -26,9 +26,12 @@
 # ---------------- 名词小词典（看不懂下面的注释先看这里） ----------------
 # 节点：你自己的一台“翻墙服务器入口”。手机/电脑上的客户端连上它，再由它替你上网。
 # 协议：客户端和服务器之间“说话的方式”，比如 VLESS、VMess、Trojan、Shadowsocks、
-#       AnyTLS、Hysteria2、TUIC、Snell v5、Snell v6、SOCKS5。不同协议伪装方式、速度、兼容性不一样。
-# 内核：真正干活的程序。本脚本按协议自动选：Xray、sing-box、官方 hysteria 或官方 snell-server。
+#       AnyTLS、Hysteria2、TUIC、Snell v5、Snell v6、SOCKS5、Tsubasa。不同协议伪装方式、速度、兼容性不一样。
+# 内核：真正干活的程序。本脚本按协议自动选：Xray、sing-box、官方 hysteria、官方 snell-server 或官方 tsubasa-tun。
 #       脚本只负责下载它、写好配置、让它开机自己跑起来。
+# Tsubasa：专治高丢包线路的 UDP 隧道协议（服务端 tsubasa-tun，官方图形客户端 yamabiko），
+#       自带前向纠错（FEC）、混淆（-obfs）和 TCP 多流传输（-streams），晚高峰丢包看剧/游戏不易卡顿。
+#       需要 /dev/net/tun 与 root 权限，客户端直接粘贴 tsubasa:// 链接到 yamabiko 即可。
 # SOCKS5：最通用的代理协议（由 Xray 内核运行），带随机生成的用户名和密码认证，支持 TCP 和 UDP。
 #       注意：SOCKS5 是明文传输（没有加密和伪装），适合做落地机 / 链式代理、Telegram 代理或常规工具，
 #       不建议直接用来跨墙连接。
@@ -811,6 +814,11 @@ _gh_expect_sum() {
     XTLS/Xray-core)
       _ges=$(_gh_text "https://github.com/${_ges_repo}/releases/download/${_ges_tag}/${_ges_asset}.dgst" \
         | sed -n 's/^SHA2-256=[[:space:]]*//p' | head -1 | tr -d ' \r\n' | tr 'A-F' 'a-f')
+      ;;
+    AFK-in-RL/tsubasa)
+      _ges_v=${_ges_tag#v}
+      _ges=$(_gh_text "https://github.com/${_ges_repo}/releases/download/${_ges_tag}/SHA256SUMS-${_ges_v}" \
+        | awk -v a="${_ges_asset}" '{ f=$2; sub(/^\*/, "", f); if (f == a) { print tolower($1); exit } }')
       ;;
   esac
   if [ -z "$_ges" ]; then
@@ -1788,7 +1796,7 @@ _is_udp_node() { # 只有 UDP 节点才需要：Hysteria2、TUIC、Shadowsocks�
     hysteria) [ -f "$_d/config.yaml" ] ;;
     sing-box) grep -q '"type": *"tuic"' "$_d/config.json" 2>/dev/null ;;
     xray) grep -q '"protocol": *"shadowsocks"' "$_d/config.json" 2>/dev/null ;;
-    snell-v5) [ -f "$_d/config.conf" ] ;;
+    snell-v5|tsubasa) [ -f "$_d/config.conf" ] ;;
     *) return 1 ;;
   esac
 }
@@ -1798,8 +1806,8 @@ _listen() { # 打印配置里的监听地址（去掉引号）
     hysteria)
       sed -n 's/^listen:[[:space:]]*//p' "$NODES_DIR/$id/config.yaml" 2>/dev/null | head -1 | tr -d "\"' \r"
       ;;
-    snell-v5|snell-v6)
-      sed -n 's/^[[:space:]]*listen[[:space:]]*=[[:space:]]*//p' "$NODES_DIR/$id/config.conf" 2>/dev/null | head -1 | tr -d ' \r'
+    snell-v5|snell-v6|tsubasa)
+      sed -n 's/^[[:space:]]*listen[[:space:]]*=[[:space:]]*//p' "$NODES_DIR/$id/config.conf" 2>/dev/null | head -1 | tr -d "\"' \r"
       ;;
     *)
       sed -n 's/.*"listen":[[:space:]]*"\([^"]*\)".*/\1/p' "$NODES_DIR/$id/config.json" 2>/dev/null | head -1
@@ -1815,7 +1823,7 @@ _load() { # 读出 UDP 主端口 port 和要管的地址族 fams
       hysteria)
         _lp=${_ll%%,*}; port=${_lp##*:}
         ;;
-      snell-v5|snell-v6)
+      snell-v5|snell-v6|tsubasa)
         _lp=${_ll%%,*}; port=${_lp##*:}
         ;;
       *)
@@ -2134,6 +2142,7 @@ _active() {
       xray) systemctl is-active --quiet "xray-node@$1" ;;
       snell-v5) systemctl is-active --quiet "snell-v5-node@$1" ;;
       snell-v6) systemctl is-active --quiet "snell-v6-node@$1" ;;
+      tsubasa) systemctl is-active --quiet "tsubasa-node@$1" ;;
       *) systemctl is-active --quiet "hysteria-node@$1" ;;
     esac
     return
@@ -3191,6 +3200,7 @@ _stop_outside() {
       hysteria) _x_unit="hysteria-node@${_x_id}" ;;
       snell-v5) _x_unit="snell-v5-node@${_x_id}" ;;
       snell-v6) _x_unit="snell-v6-node@${_x_id}" ;;
+      tsubasa) _x_unit="tsubasa-node@${_x_id}" ;;
       *) _x_unit="xray-node@${_x_id}" ;;
     esac
     systemctl stop "$_x_unit" >/dev/null 2>&1 || true
@@ -3217,6 +3227,7 @@ _stop_inside() {
     "$WANTS/singbox-node@${_x_id}.service" \
     "$WANTS/snell-v5-node@${_x_id}.service" \
     "$WANTS/snell-v6-node@${_x_id}.service" \
+    "$WANTS/tsubasa-node@${_x_id}.service" \
     "$RUNLEVEL/xray-node-${_x_id}"
   if [ -f "$INITD/xray-node-${_x_id}" ] && command -v rc-service >/dev/null 2>&1; then
     (sleep 1; rc-service "xray-node-${_x_id}" stop >/dev/null 2>&1 || true; rm -f "$INITD/xray-node-${_x_id}") >/dev/null 2>&1 &
@@ -3368,11 +3379,13 @@ _sb=${SB_BIN_PATH:-/usr/local/bin/sing-box}
 _hy=${HY_BIN_PATH:-/usr/local/bin/hysteria}
 _sn5=${SNELL5_BIN_PATH:-/usr/local/bin/snell-server-v5}
 _sn6=${SNELL6_BIN_PATH:-/usr/local/bin/snell-server-v6}
+_ts=${TSUBASA_BIN_PATH:-/usr/local/bin/tsubasa-tun}
 case "$_core" in
   hysteria) exec "$_hy" server -c "$_dir/config.yaml" ;;
   sing-box) exec "$_sb" run -c "$_dir/config.json" ;;
   snell-v5) exec "$_sn5" -c "$_dir/config.conf" ;;
   snell-v6) exec "$_sn6" -c "$_dir/config.conf" ;;
+  tsubasa) exec "$_ts" -config "$_dir/config.conf" ;;
   *) exec "$_xray" -config "$_dir/config.json" ;;
 esac
 exit 1
@@ -4256,7 +4269,7 @@ for _d in /etc/xray-node/nodes/*/; do
   _name=$(sed -n 's/^节点名: //p' "${_d}node.txt" | head -n 1 | tr -d '\r')
   [ -n "$_name" ] || _name=$(head -n 1 "${_d}name" 2>/dev/null | tr -d '\r')
   # 第一条分享链接就是主链接
-  _link=$(grep -m1 -E '^(vless|trojan|vmess|ss|anytls|hysteria2|tuic|snell|socks5)://' "${_d}node.txt" | tr -d '\r')
+  _link=$(grep -m1 -E '^(vless|trojan|vmess|ss|anytls|hysteria2|tuic|snell|socks5|tsubasa)://' "${_d}node.txt" | tr -d '\r')
   # Loon 行：“名字 = 协议,”，协议名首字母大写（Surge 行是小写，不会认错）
   _loon=$(grep -m1 -E '^[^ ].* = (VLESS|Trojan|VMess|Shadowsocks|AnyTLS|Hysteria2|Snell|SOCKS5),' "${_d}node.txt" | tr -d '\r')
   _surge=$(grep -m1 -E '^[^ ].* = snell,' "${_d}node.txt" | tr -d '\r')
@@ -4267,6 +4280,7 @@ for _d in /etc/xray-node/nodes/*/; do
   case "$_link" in
     snell://*version=6*) printf "\n${C}${B}【1】通用节点链接${N}（Clash Verge 1.19.34+、sing-box、Loon 等支持 Snell v6 的客户端；v2rayN 不支持）\n\n" ;;
     snell://*) printf "\n${C}${B}【1】通用节点链接${N}（小火箭、Clash Verge、Loon 等，复制整行导入；v2rayN 不支持 Snell）\n\n" ;;
+    tsubasa://*) printf "\n${C}${B}【1】通用节点链接${N}（粘贴到官方客户端 yamabiko 导入：github.com/AFK-in-RL/yamabiko）\n\n" ;;
     *) printf "\n${C}${B}【1】通用节点链接${N}（v2rayN、小火箭、Clash Verge、NekoBox 等，复制整行导入）\n\n" ;;
   esac
   if [ -n "$_link" ]; then
@@ -4280,6 +4294,7 @@ for _d in /etc/xray-node/nodes/*/; do
   else
     case "$_link" in
       tuic://*) printf "Loon 不支持 TUIC，请用上面的通用链接。\n" ;;
+      tsubasa://*) printf "Tsubasa 需使用官方客户端 yamabiko（github.com/AFK-in-RL/yamabiko），请复制上面的链接导入。\n" ;;
       *) printf "这个节点是旧版脚本装的，没有现成的 Loon 行。请用上面的通用链接，或输入 jiedian all 看参数在 Loon 里手动添加。\n" ;;
     esac
   fi
@@ -4409,6 +4424,7 @@ _stop_remove_svc() {
       hysteria) _x_unit="hysteria-node@${_x_id}" ;;
       snell-v5) _x_unit="snell-v5-node@${_x_id}" ;;
       snell-v6) _x_unit="snell-v6-node@${_x_id}" ;;
+      tsubasa) _x_unit="tsubasa-node@${_x_id}" ;;
       *) _x_unit="xray-node@${_x_id}" ;;
     esac
     systemctl stop "$_x_unit" >/dev/null 2>&1
@@ -4495,7 +4511,8 @@ _uninstall_all() {
   fi
   rm -f /etc/systemd/system/xray-node@.service /etc/systemd/system/singbox-node@.service \
     /etc/systemd/system/hysteria-node@.service /etc/systemd/system/snell-v5-node@.service \
-    /etc/systemd/system/snell-v6-node@.service /etc/systemd/system/xray-node-fw.service \
+    /etc/systemd/system/snell-v6-node@.service /etc/systemd/system/tsubasa-node@.service \
+    /etc/systemd/system/xray-node-fw.service \
     /etc/systemd/system/xray-node-expire.service /etc/systemd/system/xray-node-expire.timer
   rm -f /etc/init.d/xray-node-fw /etc/init.d/xray-node-expire /etc/sysctl.d/99-xray-node-overcommit.conf
   rm -f /etc/cron.d/xray-node-expire
@@ -4824,12 +4841,13 @@ export GOMEMLIMIT=${_hy_gomem}MiB"
     sing-box) _si_bin="$SB_BIN"; _si_args="run -c $_si_cfg"; _si_tpl=/etc/systemd/system/singbox-node@.service; _si_unit="singbox-node@${_si_id}" ;;
     snell-v5) _si_cfg=/etc/xray-node/nodes/"$_si_id"/config.conf; _si_bin="$SNELL5_BIN"; _si_args="-c $_si_cfg"; _si_tpl=/etc/systemd/system/snell-v5-node@.service; _si_unit="snell-v5-node@${_si_id}" ;;
     snell-v6) _si_cfg=/etc/xray-node/nodes/"$_si_id"/config.conf; _si_bin="$SNELL6_BIN"; _si_args="-c $_si_cfg"; _si_tpl=/etc/systemd/system/snell-v6-node@.service; _si_unit="snell-v6-node@${_si_id}" ;;
+    tsubasa)  _si_cfg=/etc/xray-node/nodes/"$_si_id"/config.conf; _si_bin="$TSUBASA_BIN"; _si_args="-config $_si_cfg"; _si_tpl=/etc/systemd/system/tsubasa-node@.service; _si_unit="tsubasa-node@${_si_id}" ;;
     *)        _si_bin="$XRAY_BIN"; _si_args="-config $_si_cfg"; _si_tpl=/etc/systemd/system/xray-node@.service; _si_unit="xray-node@${_si_id}" ;;
   esac
-  # 小内存机器上 Xray / sing-box 也让 Go 勤快点回收内存，少占一些，不容易被系统杀掉
+  # 小内存机器上 Xray / sing-box / Tsubasa 也让 Go 勤快点回收内存，少占一些，不容易被系统杀掉
   if [ "$LOW_MEM" = "1" ]; then
     case "$_si_core" in
-      xray|sing-box)
+      xray|sing-box|tsubasa)
         _si_unit_env="Environment=GOGC=30"
         _si_openrc_env="export GOGC=30"
         ;;
@@ -4877,6 +4895,7 @@ NoNewPrivileges=true"
       sing-box) _si_tpl_bin="$SB_BIN"; _si_tpl_args="run -c /etc/xray-node/nodes/%i/config.json"; _si_tpl_desc="sing-box node %i" ;;
       snell-v5) _si_tpl_bin="$SNELL5_BIN"; _si_tpl_args="-c /etc/xray-node/nodes/%i/config.conf"; _si_tpl_desc="Snell v5 node %i" ;;
       snell-v6) _si_tpl_bin="$SNELL6_BIN"; _si_tpl_args="-c /etc/xray-node/nodes/%i/config.conf"; _si_tpl_desc="Snell v6 node %i" ;;
+      tsubasa)  _si_tpl_bin="$TSUBASA_BIN"; _si_tpl_args="-config /etc/xray-node/nodes/%i/config.conf"; _si_tpl_desc="Tsubasa node %i" ;;
       *)        _si_tpl_bin="$XRAY_BIN"; _si_tpl_args="-config /etc/xray-node/nodes/%i/config.json"; _si_tpl_desc="Xray node %i" ;;
     esac
     if [ -x /usr/local/bin/xray-node-run ]; then
@@ -6072,6 +6091,7 @@ _route_refresh_all() {
         hysteria) _rr_unit=/etc/systemd/system/hysteria-node@.service ;;
         snell-v5) _rr_unit=/etc/systemd/system/snell-v5-node@.service ;;
         snell-v6) _rr_unit=/etc/systemd/system/snell-v6-node@.service ;;
+        tsubasa)  _rr_unit=/etc/systemd/system/tsubasa-node@.service ;;
         *) _rr_unit=/etc/systemd/system/xray-node@.service ;;
       esac
     else
@@ -6288,6 +6308,7 @@ _fix_existing_snell_ipv6() {
     if _port_on_v6 "$_sport" tcp && { [ "$_sudp" = 0 ] || _port_on_v6 "$_sport" udp; }; then continue; fi
     _sid=$(basename "$_sd")
     _score=$(tr -d ' \r\n' 2>/dev/null < "${_sd}core")
+    case "$_score" in snell-v5|snell-v6) ;; *) continue ;; esac
     cp -a "$_scfg" "${_scfg}.bak-ipv6" || { warn "节点 $_sid 无法备份配置，跳过 IPv6"; continue; }
     if [ "$_score" = "snell-v6" ]; then
       if ! awk -v p="$_sport" '
@@ -7103,6 +7124,92 @@ _dl_snell_inner() { # _dl_snell_inner <5|6>
 
 dl_snell() { _snell_prepare; _dl_snell_inner "$1"; _dl_rc=$?; _dns64_off; return "$_dl_rc"; }
 
+# ---------- 下载 Tsubasa 内核（tsubasa-tun） ----------
+# 官方发布在 AFK-in-RL/tsubasa，静态 Go 程序，提供 linux-amd64 与 linux-arm64 的 tar.gz 及 SHA256SUMS-<ver>。
+_latest_tsubasa_ver() {
+  _tv=$(_latest_tag_raw "AFK-in-RL/tsubasa" | sed 's|.*%2[Ff]||; s|.*/||; s/^v//') || _tv=""
+  case "$_tv" in ''|*[!0-9A-Za-z.-]*) return 1 ;; esac
+  printf '%s' "$_tv"
+}
+
+_tsubasa_local_ver() { # _tsubasa_local_ver <二进制>
+  "$1" -version 2>/dev/null | awk '{ print $2; exit }' | sed 's/^v//' | tr -d ' \r\n'
+}
+
+_tsubasa_asset() { # _tsubasa_asset <版本号>
+  case "$MACH" in
+    amd64) printf 'tsubasa-%s-linux-amd64.tar.gz' "$1" ;;
+    arm64) printf 'tsubasa-%s-linux-arm64.tar.gz' "$1" ;;
+    *) return 1 ;;
+  esac
+}
+
+_dl_tsubasa_inner() {
+  step "[下载] 获取 Tsubasa 内核（tsubasa-tun）…"
+  if [ "$FORCE_DL" != "1" ] && [ -x "$TSUBASA_BIN" ]; then
+    _ts_have=$(_tsubasa_local_ver "$TSUBASA_BIN")
+    if [ -n "$_ts_have" ]; then
+      info "Tsubasa 已存在，直接用现有的：v${_ts_have}"
+      return 0
+    fi
+  fi
+  _ts_latest=$(_latest_tsubasa_ver) || die "取不到 Tsubasa 版本号，无法核对校验值，已停止安装"
+  _ts_asset=$(_tsubasa_asset "$_ts_latest") || die "Tsubasa 官方目前只提供 x86_64 和 ARM64 程序，不支持当前架构：$(uname -m)"
+  recover_disk_space
+  _ts_free=$(_disk_free_mb /usr/local)
+  if [ -z "$_ts_free" ]; then _ts_free=$(_disk_free_mb /); fi
+  if [ -n "$_ts_free" ] && [ "$_ts_free" -lt 45 ]; then
+    die "磁盘剩余大约 ${_ts_free}MB，装不下 Tsubasa（大约还要 45MB）。请先删掉不用的文件再重跑。"
+  fi
+  DL_DIR=$(pick_dldir) || die "无法创建临时下载目录，请检查磁盘空间和 /tmp 权限"
+  _ts_tgz="$DL_DIR/${_ts_asset}"
+  _ts_url="https://github.com/AFK-in-RL/tsubasa/releases/download/v${_ts_latest}/${_ts_asset}"
+  _dl_ok=0
+  info "尝试下载：${_ts_asset}"
+  if gh_api_dl "AFK-in-RL/tsubasa" "$_ts_asset" "$_ts_tgz"; then
+    _dl_ok=1
+  else
+    warn "API 路线失败，换 github.com 直链和镜像试试…"
+    rm -f "$_ts_tgz"
+    info "尝试下载：$_ts_url"
+    if _gh_get "$_ts_url" "$_ts_tgz"; then
+      _dl_ok=1
+    fi
+  fi
+  if [ "$_dl_ok" != "1" ]; then
+    rm -rf "$DL_DIR"
+    die "Tsubasa 下载失败：到 GitHub 的网络不稳定，稍等几分钟后重跑脚本试试$(_gh_hint)"
+  fi
+  _verify_dl "$_ts_tgz" "AFK-in-RL/tsubasa" "v${_ts_latest}" "$_ts_asset" \
+    || { rm -rf "$DL_DIR"; die "Tsubasa 安装包校验没通过，已停止。请稍后重跑脚本"; }
+  rm -rf "$DL_DIR/ts-dl" "${TSUBASA_BIN}.new"
+  mkdir -p "$DL_DIR/ts-dl" || { rm -rf "$DL_DIR"; die "无法创建 Tsubasa 解压目录"; }
+  _pace_start
+  tar -xzf "$_ts_tgz" -C "$DL_DIR/ts-dl" >/dev/null 2>&1 \
+    || { _pace_stop; rm -rf "$DL_DIR"; die "解压 Tsubasa 安装包失败"; }
+  _ts_found=$(find "$DL_DIR/ts-dl" -type f -name 'tsubasa-tun' 2>/dev/null | head -1)
+  [ -n "$_ts_found" ] && [ -s "$_ts_found" ] || { _pace_stop; rm -rf "$DL_DIR"; die "解压后没找到 tsubasa-tun 文件"; }
+  { install -m 0755 "$_ts_found" "${TSUBASA_BIN}.new" 2>/dev/null \
+    || { cp -f "$_ts_found" "${TSUBASA_BIN}.new" && chmod 0755 "${TSUBASA_BIN}.new"; }; } \
+    || { _pace_stop; rm -rf "$DL_DIR"; rm -f "${TSUBASA_BIN}.new"; die "安装 Tsubasa 失败"; }
+  _pace_stop
+  rm -rf "$DL_DIR"
+  drop_page_cache
+  _ts_run=$("${TSUBASA_BIN}.new" -version 2>&1)
+  _ts_rc=$?
+  if [ "$_ts_rc" -ne 0 ]; then
+    rm -f "${TSUBASA_BIN}.new"
+    die "下载的 Tsubasa 内核跑不起来（退出码 ${_ts_rc}）。内存大约 ${MEM_MB:-未知}MB。系统说：$(printf '%s' "$_ts_run" | tr '\n' ' ' | cut -c1-300)"
+  fi
+  mv -f "${TSUBASA_BIN}.new" "$TSUBASA_BIN"
+  _dns64_off
+  mark_our_bin "tsubasa-tun"
+  _ts_have=$(_tsubasa_local_ver "$TSUBASA_BIN")
+  info "Tsubasa 安装成功：v${_ts_have:-$_ts_latest}"
+}
+
+dl_tsubasa() { _gh_prepare; _dl_tsubasa_inner; _dl_rc=$?; _dns64_off; return "$_dl_rc"; }
+
 # ---------- 1. 必须是 root ----------
 # 装软件、写系统配置、改防火墙都要管理员（root）权限；普通用户自动用 sudo / doas 提权。
 if [ "$(id -u)" -ne 0 ]; then
@@ -7166,6 +7273,7 @@ SB_BIN="/usr/local/bin/sing-box"
 HY_BIN="/usr/local/bin/hysteria"
 SNELL5_BIN="/usr/local/bin/snell-server-v5"
 SNELL6_BIN="/usr/local/bin/snell-server-v6"
+TSUBASA_BIN="/usr/local/bin/tsubasa-tun"
 LOW_MEM=0
 SWAP_OK=0
 MEM_MB=""
@@ -7197,8 +7305,9 @@ _drop_partial_node() {
       hysteria) _dp_units="hysteria-node@${_dp_id}" ;;
       snell-v5) _dp_units="snell-v5-node@${_dp_id}" ;;
       snell-v6) _dp_units="snell-v6-node@${_dp_id}" ;;
+      tsubasa) _dp_units="tsubasa-node@${_dp_id}" ;;
       xray) _dp_units="xray-node@${_dp_id}" ;;
-      *) _dp_units="xray-node@${_dp_id} singbox-node@${_dp_id} hysteria-node@${_dp_id} snell-v5-node@${_dp_id} snell-v6-node@${_dp_id}" ;;
+      *) _dp_units="xray-node@${_dp_id} singbox-node@${_dp_id} hysteria-node@${_dp_id} snell-v5-node@${_dp_id} snell-v6-node@${_dp_id} tsubasa-node@${_dp_id}" ;;
     esac
     for _dp_unit in $_dp_units; do
       systemctl stop "$_dp_unit" >/dev/null 2>&1
@@ -7659,6 +7768,7 @@ _update_one_core() (
     hysteria) _u_repo="apernet/hysteria"; _u_bin="$HY_BIN" ;;
     snell-v5) _u_repo=""; _u_bin="$SNELL5_BIN"; _u_our="snell-server-v5"; _u_snell_maj="5" ;;
     snell-v6) _u_repo=""; _u_bin="$SNELL6_BIN"; _u_our="snell-server-v6"; _u_snell_maj="6" ;;
+    tsubasa)  _u_repo="AFK-in-RL/tsubasa"; _u_bin="$TSUBASA_BIN"; _u_our="tsubasa-tun" ;;
     *)        _u_repo="SagerNet/sing-box"; _u_bin="$SB_BIN" ;;
   esac
   # 首次安装时会复用机器上已有的内核；那可能属于其他服务，不能覆盖升级。
@@ -7671,6 +7781,7 @@ _update_one_core() (
     case "$_ucore" in
       hysteria) _u_inst=$(_hysteria_local_ver "$_u_bin") ;;
       snell-v5|snell-v6) _u_inst=$(_snell_local_ver "$_u_bin") ;;
+      tsubasa) _u_inst=$(_tsubasa_local_ver "$_u_bin") ;;
       *) _u_inst=$(_ver_num "$("$_u_bin" version 2>/dev/null | head -1)") ;;
     esac
   fi
@@ -7682,6 +7793,8 @@ _update_one_core() (
     _gh_prepare
     if [ "$_ucore" = "hysteria" ]; then
       _u_latest=$(_latest_hysteria_ver) || _u_latest=""
+    elif [ "$_ucore" = "tsubasa" ]; then
+      _u_latest=$(_latest_tsubasa_ver) || _u_latest=""
     else
       _u_latest=$(_latest_tag "$_u_repo") || _u_latest=""
     fi
@@ -7746,6 +7859,7 @@ _update_one_core() (
       hysteria) dl_hysteria ;;
       snell-v5) dl_snell 5 ;;
       snell-v6) dl_snell 6 ;;
+      tsubasa)  dl_tsubasa ;;
       *)        dl_singbox ;;
     esac
   ); then
@@ -7826,7 +7940,7 @@ if [ "$UPDATE_MODE" = "1" ]; then
     [ -f "${_ud}core" ] || continue
     _uc=$(tr -d ' \r\n' 2>/dev/null < "${_ud}core")
     case "$_uc" in
-      xray|sing-box|hysteria|snell-v5|snell-v6)
+      xray|sing-box|hysteria|snell-v5|snell-v6|tsubasa)
         case " $_u_cores " in *" $_uc "*) ;; *) _u_cores="$_u_cores $_uc" ;; esac
         ;;
     esac
@@ -7973,7 +8087,7 @@ case "$SERVER_IP" in
 esac
 
 # ---------- 4. 问：协议 ----------
-# 10 种协议任选一种。看不懂就用默认 1（VLESS + REALITY + Vision），目前最不容易被识别。
+# 11 种协议任选一种。看不懂就用默认 1（VLESS + REALITY + Vision），目前最不容易被识别。
 step "[2/4] 选一个协议"
 printf "  1) VLESS + REALITY + Vision（推荐，最难被识别）\n"
 printf "  2) VMess + WebSocket（兼容性好，老客户端也支持）\n"
@@ -7985,6 +8099,7 @@ printf "  7) TUIC（UDP，低延迟）\n"
 printf "  8) Snell v5（Surge 生态轻量协议，含 QUIC 代理模式，兼容 v4 客户端；需同时放行 TCP 和 UDP）\n"
 printf "  9) Snell v6（Surge 生态最新版，PSK 派生流量特征防识别、无需配置混淆；支持 Surge / Loon / mihomo 等 v6 客户端）\n"
 printf " 10) SOCKS5（通用代理，带账号密码认证，适合落地/链式代理或 Telegram；明文无加密）\n"
+printf " 11) Tsubasa（抗高丢包 UDP 隧道，自带 FEC 纠错 + 多流 -streams，晚高峰看剧/打游戏不卡；客户端用 yamabiko）\n"
 while true; do
   ask "请选择" "1" _proto
   case "$_proto" in
@@ -7998,6 +8113,7 @@ while true; do
     8) PROTO="snell5"; break ;;
     9) PROTO="snell6"; break ;;
     10) PROTO="socks5"; break ;;
+    11) PROTO="tsubasa"; break ;;
     *) warn "没有这个选项，请重新选择" ;;
   esac
 done
@@ -8012,21 +8128,26 @@ case "$PROTO" in
   snell5) PROTO_NAME="Snell v5"; _nm_proto="Snell5" ;;
   snell6) PROTO_NAME="Snell v6"; _nm_proto="Snell6" ;;
   socks5) PROTO_NAME="SOCKS5"; _nm_proto="Socks5" ;;
+  tsubasa) PROTO_NAME="Tsubasa"; _nm_proto="Tsubasa" ;;
 esac
 if [ "$PROTO" = "snell5" ] || [ "$PROTO" = "snell6" ]; then
   if [ -f /etc/alpine-release ]; then
     warn "检测到这是 Alpine 系统（musl）：官方 Snell 程序依赖 glibc，下载后会自动尝试安装 glibc 兼容层（gcompat / libc6-compat）。如果这台机器仍跑不起来，会自动安全停止，届时可改选 1-7 或 10 中的协议。"
   fi
 fi
+if [ "$PROTO" = "tsubasa" ] && [ ! -c /dev/net/tun ]; then
+  warn "未检测到 /dev/net/tun：Tsubasa（tsubasa-tun）需要内核 TUN 设备。如果是 LXC / OpenVZ 容器，请先在 VPS 控制台打开 TUN/TAP 开关再安装。"
+fi
 # 创建节点前先问名字
 _ask_node_name "$_nm_proto"
-# 1-4 和 10 用 Xray。AnyTLS / TUIC 用 sing-box。Snell v5 / v6 用官方 snell-server。
+# 1-4 和 10 用 Xray。AnyTLS / TUIC 用 sing-box。Snell v5 / v6 用官方 snell-server。Tsubasa 用官方 tsubasa-tun。
 # Hysteria2 用官方 hysteria：sing-box 1.14 解压后约 80MB，64MB 内存的 NAT 会在下载或启动时被撑死。
 case "$PROTO" in
   hy2) CORE="hysteria" ;;
   anytls|tuic) CORE="sing-box" ;;
   snell5) CORE="snell-v5" ;;
   snell6) CORE="snell-v6" ;;
+  tsubasa) CORE="tsubasa" ;;
   *) CORE="xray" ;;
 esac
 # 内存很小的机器上已经有节点了：每个节点都要占二三十 MB，再加一个可能把旧节点挤掉
@@ -8040,7 +8161,7 @@ fi
 # 默认给一个随机的空闲端口。NAT VPS 的“公网映射端口”是服务商分配给你的外部端口，要写进链接。
 step "[3/4] 节点用哪个端口？"
 case "$PROTO" in
-  hy2|tuic) _PORT_PROTO=udp ;;
+  hy2|tuic|tsubasa) _PORT_PROTO=udp ;;
   ss|snell5) _PORT_PROTO=both ;;
   *) _PORT_PROTO=tcp ;;
 esac
@@ -8202,6 +8323,8 @@ SNELL_PSK=$(rand_hex 16)
 # SOCKS5 账号和密码：纯十六进制字符，避免 URL / Loon / Surge / YAML 转义问题
 SOCKS_USER=$(rand_hex 8)
 SOCKS_PASS=$(rand_hex 16)
+# Tsubasa PSK 密码：32 字节（64 位十六进制字符），存放在仅 root 可读的 config.conf 中
+TSUBASA_PASS=$(rand_hex 32)
 SS_PASS=""
 if command -v openssl >/dev/null 2>&1; then
   SS_PASS=$(openssl rand -base64 16 2>/dev/null | tr -d '\r\n')
@@ -8221,16 +8344,18 @@ case "$PROTO" in
   anytls) [ -n "$ANYTLS_PASS" ] || die "随机密码生成失败，没有装上节点" ;;
   tuic)   [ -n "$UUID" ] && [ -n "$TUIC_PASS" ] || die "随机 UUID 或密码生成失败，没有装上节点" ;;
   socks5) [ -n "$SOCKS_USER" ] && [ -n "$SOCKS_PASS" ] || die "随机 SOCKS5 账号密码生成失败，没有装上节点" ;;
+  tsubasa) [ -n "$TSUBASA_PASS" ] || die "随机 Tsubasa 密码生成失败，没有装上节点" ;;
 esac
 info "账号密码已随机生成（装完会显示在链接里，完整参数平时输入 jiedian all 能看）"
 
 # ---------- 8. 下载内核 ----------
-# 1-4 和 10 用 Xray，5 和 7 用 sing-box，6 用官方 hysteria，8 和 9 用官方 snell-server。已经有能用的就不重复下载。
+# 1-4 和 10 用 Xray，5 和 7 用 sing-box，6 用官方 hysteria，8 和 9 用官方 snell-server，11 用官方 tsubasa-tun。已经有能用的就不重复下载。
 case "$CORE" in
   xray)     dl_xray ;;
   hysteria) dl_hysteria ;;
   snell-v5) dl_snell 5 ;;
   snell-v6) dl_snell 6 ;;
+  tsubasa)  dl_tsubasa ;;
   *)        dl_singbox ;;
 esac
 
@@ -8645,6 +8770,41 @@ _sb_test=$("$SB_BIN" check -c "$SB_CONF" 2>&1) \
   || die "配置文件校验没通过。$(printf '%s' "$_sb_test" | tr '\n' ' ' | cut -c1-300)"
 info "配置文件校验通过"
 
+elif [ "$CORE" = "tsubasa" ]; then
+# ---------- Tsubasa 配置（tsubasa-tun） ----------
+# 每个节点分配独立的 TUN 网卡名（tsub<ID>）和 10.9.<N>.0/24 网段，多节点并存不冲突。
+# 开启 -gateway -fec -obfs -streams -multi，匹配 yamabiko 客户端多流加速与多设备同时连接。
+TSUBASA_CONF="$NODE_DIR/config.conf"
+case "$TSUBASA_PASS" in
+  *[!0-9a-f]*|"") die "随机 Tsubasa 密码生成失败，没有装上节点" ;;
+esac
+_ts_sub=$(( (NODE_ID - 1) % 250 ))
+TSUBASA_TUN="tsub${NODE_ID}"
+TSUBASA_TUN_ADDR="10.9.${_ts_sub}.1/24"
+TSUBASA_CLIENT_NET="10.9.${_ts_sub}.0/24"
+if [ "$IPVER" = "6" ] || _v6_listen_ok; then
+  TSUBASA_LISTEN=":${PORT}"
+else
+  TSUBASA_LISTEN="0.0.0.0:${PORT}"
+fi
+_tsubasa_write_config() {
+  {
+    printf 'mode = "server"\n'
+    printf 'listen = "%s"\n' "$TSUBASA_LISTEN"
+    printf 'tun = "%s"\n' "$TSUBASA_TUN"
+    printf 'tun-addr = "%s"\n' "$TSUBASA_TUN_ADDR"
+    printf 'gateway = true\n'
+    printf 'fec = true\n'
+    printf 'obfs = true\n'
+    printf 'streams = true\n'
+    printf 'multi = true\n'
+    printf 'password = "%s"\n' "$TSUBASA_PASS"
+  } > "$TSUBASA_CONF"
+  chmod 600 "$TSUBASA_CONF" 2>/dev/null
+}
+_tsubasa_write_config
+info "Tsubasa 配置文件已写入（已启用 -gateway -fec -obfs -streams -multi，网段 ${TSUBASA_TUN_ADDR}）"
+
 else
 # ---------- Snell 配置（v5 / v6） ----------
 SNELL_CONF="$NODE_DIR/config.conf"
@@ -8748,7 +8908,7 @@ _svc_install "$NODE_ID"
 # 服务显示"已启动"不代表真在工作，端口没监听节点就是坏的，直接报错不忽悠
 _SVC_PROTOS="tcp"
 case "$PROTO" in
-  hy2|tuic) _SVC_PROTOS="udp" ;;
+  hy2|tuic|tsubasa) _SVC_PROTOS="udp" ;;
   ss)       _SVC_PROTOS="tcp udp" ;;  # ss 配了 tcp,udp：只查 TCP 的话，UDP 没起来也发现不了
 esac
 _svc_listen_ok=1
@@ -8768,7 +8928,7 @@ if [ "$_svc_listen_ok" = "1" ]; then
   else
     case "$CORE" in
       hysteria) _svc_cfg_pat="/etc/xray-node/nodes/${NODE_ID}/config.yaml" ;;
-      snell-v5|snell-v6) _svc_cfg_pat="/etc/xray-node/nodes/${NODE_ID}/config.conf" ;;
+      snell-v5|snell-v6|tsubasa) _svc_cfg_pat="/etc/xray-node/nodes/${NODE_ID}/config.conf" ;;
       *) _svc_cfg_pat="/etc/xray-node/nodes/${NODE_ID}/config.json" ;;
     esac
     if command -v pgrep >/dev/null 2>&1; then
@@ -8793,7 +8953,7 @@ _svc_recheck() { # _svc_recheck [等几秒] [协议列表]
   elif command -v pgrep >/dev/null 2>&1; then
     case "$CORE" in
       hysteria) _sr_pat="/etc/xray-node/nodes/${NODE_ID}/config.yaml" ;;
-      snell-v5|snell-v6) _sr_pat="/etc/xray-node/nodes/${NODE_ID}/config.conf" ;;
+      snell-v5|snell-v6|tsubasa) _sr_pat="/etc/xray-node/nodes/${NODE_ID}/config.conf" ;;
       *) _sr_pat="/etc/xray-node/nodes/${NODE_ID}/config.json" ;;
     esac
     pgrep -f "$_sr_pat" >/dev/null 2>&1 || _svc_listen_ok=0
@@ -8870,6 +9030,18 @@ elif [ "$_svc_listen_ok" != "1" ] && [ "$PROTO" = "snell6" ] \
   chmod 600 "$SNELL_CONF" 2>/dev/null
   _svc_restart "$NODE_ID"
   _svc_recheck 15 tcp
+elif [ "$_svc_listen_ok" != "1" ] && [ "$PROTO" = "tsubasa" ] \
+  && [ "$TSUBASA_LISTEN" = ":${PORT}" ]; then
+  if [ "$IPVER" = "6" ]; then
+    warn "Tsubasa 同时听 IPv4 和 IPv6 没成功，改回只听 IPv6 再试一次"
+    TSUBASA_LISTEN="[::]:${PORT}"
+  else
+    warn "Tsubasa 同时听 IPv4 和 IPv6 没成功，改回只听 IPv4 再试一次"
+    TSUBASA_LISTEN="0.0.0.0:${PORT}"
+  fi
+  _tsubasa_write_config
+  _svc_restart "$NODE_ID"
+  _svc_recheck 15 udp
 fi
 # 端口跳跃：不靠“从本机连跳跃端口”来验（本机发给自己的包根本不经过 PREROUTING，永远测不通），
 # 而是看转发规则是不是真的写进了系统。服务启动时已经自动打开过一次。
@@ -8933,7 +9105,7 @@ step "[网络] 放行端口…"
 # hy2/tuic 走 UDP；其余（含 Snell v6）走 TCP
 _FW_PROTOS="tcp"
 case "$PROTO" in
-  hy2|tuic) _FW_PROTOS="udp" ;;
+  hy2|tuic|tsubasa) _FW_PROTOS="udp" ;;
   ss|snell5) _FW_PROTOS="tcp udp" ;;
 esac
 # 逐个协议放行，并记到该节点的 fw_info 里给 shanjiedian 用：
@@ -8967,6 +9139,11 @@ case "$CORE" in
         if [ "$IPVER" = "4" ] || _hy_local_ipv4 >/dev/null 2>&1; then _fw_dual=1; fi
         ;;
     esac
+    ;;
+  tsubasa)
+    if [ "${TSUBASA_LISTEN:-}" = ":${PORT}" ]; then
+      if [ "$IPVER" = "4" ] || _hy_local_ipv4 >/dev/null 2>&1; then _fw_dual=1; fi
+    fi
     ;;
 esac
 if [ "$_fw_dual" = "1" ]; then
@@ -9140,6 +9317,10 @@ case "$PROTO" in
   socks5)
     LINK="socks5://${SOCKS_USER}:${SOCKS_PASS}@${LINK_IP}:${LINK_PORT}#${NAME_ENC}"
     ;;
+  tsubasa)
+    _ts_ip_enc=$(_urlenc "$TSUBASA_CLIENT_NET")
+    LINK="tsubasa://${TSUBASA_PASS}@${LINK_IP}:${LINK_PORT}?ip=${_ts_ip_enc}&obfs=tls#${NAME_ENC}"
+    ;;
 esac
 
 # ---------- 14. 保存 + jiedian 命令 ----------
@@ -9198,6 +9379,11 @@ _node_tmp=$(mktemp "$NODE_DIR/.node.txt.XXXXXX") || die "无法创建节点资�
     socks5)
       printf "用户名: %s\n" "$SOCKS_USER"
       printf "密码: %s\n" "$SOCKS_PASS"
+      ;;
+    tsubasa)
+      printf "密码: %s\n" "$TSUBASA_PASS"
+      printf "隧道网卡 / 网段: %s（%s，客户端分配 %s）\n" "$TSUBASA_TUN" "$TSUBASA_TUN_ADDR" "$TSUBASA_CLIENT_NET"
+      printf "已开启特性: -gateway -fec -obfs -streams -multi（多流加速 + 前向纠错 + 混淆）\n"
       ;;
   esac
   case "$PROTO" in
@@ -9357,6 +9543,12 @@ _node_tmp=$(mktemp "$NODE_DIR/.node.txt.XXXXXX") || die "无法创建节点资�
       printf "  - name: \"%s\"\n    type: socks5\n    server: \"%s\"\n    port: %s\n    username: \"%s\"\n    password: \"%s\"\n    udp: true\n" \
         "$NODE_NAME" "$SERVER_IP" "$LINK_PORT" "$SOCKS_USER" "$SOCKS_PASS"
       ;;
+    tsubasa)
+      printf "官方客户端（yamabiko）: https://github.com/AFK-in-RL/yamabiko/releases\n"
+      printf "使用方法: 下载并打开 yamabiko，直接粘贴上面的 tsubasa:// 链接即可连接（服务端已开启 -streams 多流与 -fec 纠错）。\n"
+      printf "说明: 只需放行端口 %s 的 UDP；若需手动重新生成客户端链接，可在服务器运行：\n" "$LINK_PORT"
+      printf "  tsubasa-tun -config %s -link %s:%s\n" "$TSUBASA_CONF" "$LINK_IP" "$LINK_PORT"
+      ;;
   esac
   # 拦截 QUIC 是客户端的开关：给 Loon / Surge 各拼一行已经打开它的节点配置，再说明别的 App 怎么开
   CQ_PROTO="$PROTO"; CQ_NAME="$NODE_NAME"; CQ_HOST="$SERVER_IP"; CQ_PORT="$LINK_PORT"
@@ -9461,6 +9653,7 @@ printf "\n${GREEN}${BOLD}==================== 节点 %s 安装完成：%s ======
 case "$PROTO" in
   snell5) printf "\n${CYAN}${BOLD}【1】通用节点链接${NC}（小火箭、Clash Verge、Loon 等，复制整行导入；v2rayN 不支持 Snell）\n\n" ;;
   snell6) printf "\n${CYAN}${BOLD}【1】通用节点链接${NC}（Clash Verge 1.19.34+、sing-box、Loon 等支持 Snell v6 的客户端；v2rayN 不支持）\n\n" ;;
+  tsubasa) printf "\n${CYAN}${BOLD}【1】Tsubasa 节点链接${NC}（复制整行粘贴到官方客户端 yamabiko 导入：github.com/AFK-in-RL/yamabiko）\n\n" ;;
   *)      printf "\n${CYAN}${BOLD}【1】通用节点链接${NC}（v2rayN、小火箭、Clash Verge、NekoBox 等，复制整行导入）\n\n" ;;
 esac
 printf "${YELLOW}%s${NC}\n" "$LINK"
