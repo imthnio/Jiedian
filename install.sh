@@ -726,6 +726,7 @@ _dns_fix_broken() {
     fi
     if [ -L /etc/resolv.conf ] && ! rm -f /etc/resolv.conf; then
       rm -f "$_dfb_cur"
+      [ "$_dfb_new" = 1 ] && rm -f "$_dfb_bak"
       warn "无法替换 DNS 链接，原配置没动"
       return 1
     fi
@@ -825,7 +826,7 @@ _gh_expect_sum() {
     # GitHub 从 2025 年起在 API 里给每个发布文件附上 sha256（digest 字段）。sing-box 只有这一种来源。
     _ges=$(_gh_text "https://api.github.com/repos/${_ges_repo}/releases/tags/${_ges_tag}" \
       | tr ',{}' '\n\n\n' | awk -v a="\"${_ges_asset}\"" '
-          index($0, "\"name\"") && index($0, a) { hit = 1; next }
+          index($0, "\"name\"") { hit = (index($0, a) > 0); next }
           hit && index($0, "\"digest\"") { sub(/.*sha256:/, ""); gsub(/[" \r]/, ""); print tolower($0); exit }
         ')
   fi
@@ -2864,7 +2865,39 @@ _ipv6_rebind_nodes() {
           ;;
       esac
     fi
-    if [ -f "${_d}config.conf" ] && grep -Eq '^[[:space:]]*(listen[[:space:]]*=[[:space:]]*(.*\[::\]:|::0:)|ipv6[[:space:]]*=[[:space:]]*true|dns-ip-preference[[:space:]]*=[[:space:]]*(default|prefer-ipv6|prefer-ipv4|ipv6-only))' "${_d}config.conf" 2>/dev/null; then
+    if [ -f "${_d}config.conf" ] && [ "$(tr -d ' \r\n' 2>/dev/null < "${_d}core")" = "tsubasa" ] \
+      && grep -Eq '^[[:space:]]*listen[[:space:]]*=[[:space:]]*"(:|\[::\]:)[0-9]+"[[:space:]]*$' "${_d}config.conf" 2>/dev/null; then
+      _cfg="${_d}config.conf"
+      _port=$(tr -d '\r' < "$_cfg" 2>/dev/null | sed -n 's/^[[:space:]]*listen[[:space:]]*=[[:space:]]*".*:\([0-9][0-9]*\)"[[:space:]]*$/\1/p' | head -1)
+      cp -a "$_cfg" "${_cfg}.bak-ipv6off" || continue
+      awk -v p="$_port" '
+        { sub(/\r$/, "") }
+        /^[[:space:]]*listen[[:space:]]*=/ { print "listen = \"0.0.0.0:" p "\""; next }
+        { print }
+      ' "${_cfg}.bak-ipv6off" > "$_cfg" || {
+        mv -f "${_cfg}.bak-ipv6off" "$_cfg"
+        warn "节点 ${_id} 的监听地址没改成"
+        continue
+      }
+      chmod 600 "$_cfg" 2>/dev/null || true
+      _svc_restart "$_id"
+      case "$_port" in
+        ''|*[!0-9]*)
+          rm -f "${_cfg}.bak-ipv6off"
+          info "节点 ${_id} 已改为只听 IPv4"
+          ;;
+        *)
+          if wait_for_port "$_port" udp 15; then
+            rm -f "${_cfg}.bak-ipv6off"
+            info "节点 ${_id} 已改为只听 IPv4，避免关掉 IPv6 后这个节点一起停"
+          else
+            mv -f "${_cfg}.bak-ipv6off" "$_cfg"
+            _svc_restart "$_id"
+            warn "节点 ${_id} 改成只听 IPv4 后没起来，已改回原来的配置"
+          fi
+          ;;
+      esac
+    elif [ -f "${_d}config.conf" ] && grep -Eq '^[[:space:]]*(listen[[:space:]]*=[[:space:]]*(.*\[::\]:|::0:)|ipv6[[:space:]]*=[[:space:]]*true|dns-ip-preference[[:space:]]*=[[:space:]]*(default|prefer-ipv6|prefer-ipv4|ipv6-only))' "${_d}config.conf" 2>/dev/null; then
       _cfg="${_d}config.conf"
       _port=$(tr -d '\r' < "$_cfg" 2>/dev/null | sed -n 's/^[[:space:]]*listen[[:space:]]*=.*:\([0-9][0-9]*\)[[:space:]]*$/\1/p' | head -1)
       cp -a "$_cfg" "${_cfg}.bak-ipv6off" || continue
@@ -2946,6 +2979,7 @@ _ipv6_strip_links() {
       /^IPv6 端口:/ { next }
       /^hysteria2:\/\/.*@\[/ { next }
       /^snell:\/\/.*@\[/ { next }
+      /^tsubasa:\/\/.*@\[/ { next }
       / = (Hysteria2|Snell|snell),/ {
         n = split($0, a, ",")
         if (n >= 2 && a[2] ~ /:/) next
@@ -4544,7 +4578,7 @@ _uninstall_all() {
   if [ -f /etc/xray-node/our_bins ]; then
     while read -r _b; do
       case "$_b" in
-        xray|sing-box|hysteria|snell-server-v5|snell-server-v6) rm -f "/usr/local/bin/$_b" && echo "已删除脚本安装的 $_b" ;;
+        xray|sing-box|hysteria|snell-server-v5|snell-server-v6|tsubasa-tun) rm -f "/usr/local/bin/$_b" && echo "已删除脚本安装的 $_b" ;;
       esac
     done < /etc/xray-node/our_bins
   fi

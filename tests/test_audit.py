@@ -137,6 +137,45 @@ _gh_text https://api.github.com/repos/example
 """)
         self.assertNotIn('untrusted', result.stdout)
 
+    def test_gh_expect_sum_does_not_leak_digest_across_assets(self):
+        code = between('_gh_expect_sum() {', '\n# _verify_dl ')
+        other_hash = "b" * 64
+        body = (
+            '{"assets":['
+            '{"name":"target.tar.gz","size":123},'
+            f'{{"name":"other.tar.gz","digest":"sha256:{other_hash}"}}'
+            ']}'
+        )
+        result = run_shell(
+            f"_gh_text() {{ printf '%s\\n' '{body}'; }}\n"
+            + code
+            + '\n_gh_expect_sum "SagerNet/sing-box" "v1.0.0" "target.tar.gz"\n'
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout.strip(), "")
+
+    def test_dns_symlink_rm_failure_cleans_newly_created_orig_backup(self):
+        with tempfile.TemporaryDirectory() as d:
+            r = Path(d) / 'resolv.conf'
+            target = Path(d) / 'stub'
+            target.write_text('original\n')
+            r.symlink_to(target)
+            script = between('_resolv_restore() {', '\n_sha256_of() {').replace('/etc/resolv.conf', str(r))
+            result = run_shell(script + f"""
+warn() {{ echo "$1"; }}
+_dns_broken() {{ return 0; }}
+_has_ipv4_default() {{ return 0; }}
+rm() {{
+  for a in "$@"; do [ "$a" = "{r}" ] && return 1; done
+  command rm "$@"
+}}
+_dns_fix_broken
+""")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertTrue(r.is_symlink())
+            self.assertFalse(Path(str(r) + '.xray-node-orig').exists())
+            self.assertFalse(Path(str(r) + '.xray-node-cur').exists())
+
     def test_package_failure_keeps_failure_status(self):
         script = between('_dep_fail() {', '\nif _have_curl; then')
         with tempfile.TemporaryDirectory() as d:

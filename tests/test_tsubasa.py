@@ -135,6 +135,32 @@ class TsubasaProtocolTest(unittest.TestCase):
         self.assertIn('snell-v5|tsubasa) [ -f "$_d/config.conf" ] ;;', src)
         self.assertIn('tsubasa://*) printf "\\n${C}${B}【1】通用节点链接${N}（粘贴到官方客户端 yamabiko 导入', src)
         self.assertIn("xray|sing-box|hysteria|snell-v5|snell-v6|tsubasa)", src)
+        self.assertIn("xray|sing-box|hysteria|snell-server-v5|snell-server-v6|tsubasa-tun)", src)
+
+    def test_ipv6_rebind_and_strip_for_tsubasa(self):
+        rebind = between("_ipv6_rebind_nodes() {", "\n_ipv6_persist() {")
+        strip = between("_ipv6_strip_links() {", "\n_ipv6_turn_off() {")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            nd = root / "1"
+            nd.mkdir()
+            (nd / "core").write_text("tsubasa\n")
+            cfg = nd / "config.conf"
+            cfg.write_text('mode = "server"\nlisten = ":15300"\ntun = "tsub1"\npassword = "abc"\n')
+            nt = nd / "node.txt"
+            nt.write_text("tsubasa://abc@[2001:db8::1]:15300?ip=10.9.0.0%2F24&obfs=tls#HK\n")
+            res = run_sh(
+                "info() { printf 'INFO %s\\n' \"$1\"; }\n"
+                "warn() { printf 'WARN %s\\n' \"$1\"; }\n"
+                "_svc_restart() { echo RESTART $1; }\n"
+                "wait_for_port() { echo WAIT $1 $2; [ \"$2\" = udp ]; }\n"
+                + rebind + "\n" + strip
+                + f'\nXRAY_NODES_DIR="{root}"\n_ipv6_rebind_nodes\n_ipv6_strip_links\n'
+            )
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            self.assertIn("WAIT 15300 udp", res.stdout)
+            self.assertIn('listen = "0.0.0.0:15300"', cfg.read_text())
+            self.assertNotIn("2001:db8::1", nt.read_text())
 
 
 if __name__ == "__main__":

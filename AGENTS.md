@@ -384,6 +384,7 @@ os.write(fd, b'\x03')
 
 | 现象 | 根本原因 | 修法 | 教训 |
 |---|---|---|---|
+| 全部卸载后残留 `tsubasa-tun`；关 IPv6 时 Tsubasa 未改为只听 IPv4 且 IPv6 链接未清除；GitHub API 资产无 `digest` 时可能串读下一资产校验值；替换 DNS 符号链接失败时残留新建的 `.xray-node-orig` | `_uninstall_all` 漏列 `tsubasa-tun`；`_ipv6_rebind_nodes` 按 Snell TCP 逻辑处理 `config.conf` 未适配 Tsubasa 引号与 UDP 监听；`_gh_expect_sum` 遇到下一个 `"name"` 未重置 `hit`；`_dns_fix_broken` 在删链接失败时漏清 `_dfb_bak` | `_uninstall_all` 补齐 `tsubasa-tun`；`_ipv6_rebind_nodes` 与 `_ipv6_strip_links` 适配 Tsubasa；`_gh_expect_sum` 按 `"name"` 重置 `hit`；`_dns_fix_broken` 失败时清理新建备份 | 新增协议须同步检查卸载清单与 IPv6 开关路径；流式解析 JSON 须在对象边界重置匹配状态 |
 | 管理菜单掩盖删除失败，设备数限制改不动仍报成功 | 退出码被覆盖，写入和清除未检查 | 传递失败状态，临时文件写好再换上 | 失败要从子命令测到主菜单 |
 | 节点保存或卸载失败仍报成功，已有永久规则可能被误删 | 忽略写入和删除失败，只查运行规则 | 资料写好后再改名，失败停止卸载，分开查永久规则，记录失败撤销新增规则 | 覆盖写入、改名、重载与删除失败 |
 | 下载异常仍试运行、旧仓库名和共享临时文件 | 缺少可信校验或复用固定路径 | 入口绑定摘要，gl 校验结束标记与语法，内核强制校验，独立临时文件 | 同步 README 摘要再推送 |
